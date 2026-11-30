@@ -214,24 +214,20 @@ def validate_value(
         # An opaque value is not inspected: no type, no constraint, no null rule.
         # The structural limits of check_limits still apply before this point.
         return issues
-    if value is None:
-        if node.nullable or node.type == "null":
-            return issues
-        issues.append(ValueIssue(path, "nullable", "Value must not be null"))
+    if value is None and (node.nullable or node.type == "null"):
         return issues
-
     if node.type == "union":
         return _validate_union(value, node, path, context)
+    if value is None:
+        return [ValueIssue(path, "nullable", "Value must not be null")]
     if not type_matches(node.type, value):
         issues.append(ValueIssue(path, "type", type_error(node, value)))
         return issues
 
-    if node.type == "int":
-        if isinstance(value, int) and not MIN_EXACT_INT <= value <= MAX_EXACT_INT:
-            issues.append(
-                ValueIssue(path, "exact_range",
-                           f"Integer must be within [{MIN_EXACT_INT}, {MAX_EXACT_INT}]")
-            )
+    if node.type in ("int", "number") and (is_int(value) or value.is_integer()):
+        if not MIN_EXACT_INT <= value <= MAX_EXACT_INT:
+            issues.append(ValueIssue(path, "exact_range",
+                                     f"Integer must be within [{MIN_EXACT_INT}, {MAX_EXACT_INT}]"))
     if node.type == "object":
         issues.extend(_validate_object(value, node, path, context))
     elif node.type == "array":
@@ -257,7 +253,7 @@ def _same(expected: Any, actual: Any) -> bool:
     if isinstance(expected, bool) != isinstance(actual, bool):
         return False
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
-        return float(expected) == float(actual)
+        return expected == actual
     if type(expected) is not type(actual):
         return False
     if isinstance(expected, list):

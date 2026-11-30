@@ -134,6 +134,21 @@ def test_union_matches_any_alternative(descriptor):
     assert "union" in rules(check(descriptor, "/either", 99))
 
 
+@pytest.mark.parametrize("option", ["{type:'null'}", "{type:'int',nullable:true}"])
+def test_union_honors_null_alternatives(option):
+    """Null can match an alternative without marking the union itself nullable."""
+    source = "{descriptor_version:'1.0',root:{type:'union',children_options:[%s,{type:'bool'}]}}" % option
+    assert validate_document(None, compile_descriptor(source).root) == []
+
+
+@pytest.mark.parametrize("constraint", ["enum:[9007199254740993]", "const:9007199254740993"])
+def test_large_numeric_constraints_do_not_round_to_the_same_value(constraint):
+    """Report the exact comparison mismatch as well as the portable range error."""
+    root = compile_descriptor("{descriptor_version:'1.0',root:{type:'number'," + constraint + "}}").root
+    assert rules(validate_document(9007199254740992, root)) == {constraint.split(":")[0], "exact_range"}
+    assert "exact_range" in rules(validate_document(9007199254740992.0, root))
+
+
 def test_required_child_is_reported(descriptor):
     issues = check(descriptor, "/required_child", {})
     assert any(issue.rule == "required" for issue in issues)

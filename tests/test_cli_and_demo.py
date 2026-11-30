@@ -76,6 +76,35 @@ def test_merge_returns_a_new_value_in_both_modes():
     assert base == {"a": {"b": 1}} and update == {"a": {"b": 2, "c": 3}}
 
 
+@pytest.mark.parametrize("prefer", ["base", "update"])
+def test_merge_result_is_detached_and_keeps_winning_scalar_type(prefer):
+    """Mutating either one-sided subtree of the result cannot change an input."""
+    base = {"a": [{"b": 1}], "flag": True}
+    update = {"c": [{"d": 2}], "flag": 1}
+    result = merge(base, update, prefer=prefer)
+    result["a"][0].clear()
+    result["c"][0].clear()
+    assert base["a"] == [{"b": 1}] and update["c"] == [{"d": 2}]
+    assert type(result["flag"]) is (bool if prefer == "base" else int)
+
+
+def test_mount_through_an_identity_selector():
+    """Follow a non-final selector into the matched object rather than its index."""
+    base = {"items": [{"id": "a", "nested": {}}, {"id": "b", "nested": {}}]}
+    result = place_mount(base, "items.[id=b].nested.value", 3)
+    assert result["items"] == [base["items"][0], {"id": "b", "nested": {"value": 3}}]
+    assert base["items"][1]["nested"] == {}
+
+
+def test_config_revision_is_stable_across_an_unchanged_reload(tmp_path):
+    """Comments and original spacing participate in both source revisions."""
+    path = tmp_path / "source.json5"
+    path.write_text("// header\n{a:1}\n", encoding="utf-8")
+    config = Config.load(path)
+    original = config.revision
+    assert config.reload().revision == original
+
+
 # -- Config object and mount grammar ---------------------------------------
 
 

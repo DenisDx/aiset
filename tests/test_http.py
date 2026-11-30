@@ -237,6 +237,27 @@ def test_merge_route_accepts_update_priority(client):
     assert status == 400 and payload["error"]["code"] == "BAD_REQUEST"
 
 
+def test_empty_merge_preference_is_not_an_omitted_preference(client):
+    """Default only an omitted preference, not an explicitly invalid one."""
+    status, payload = client.post("/api/settings/merge", {"base": 1, "update": 2, "prefer": ""})
+    assert status == 400 and payload["error"]["code"] == "BAD_REQUEST"
+
+
+@pytest.mark.parametrize(("length", "code"), [
+    ("invalid", "BAD_REQUEST"), ("6", "BAD_REQUEST"), ("100", "PAYLOAD_TOO_LARGE"),
+])
+def test_wsgi_reports_invalid_incomplete_or_oversized_body(service, length, code):
+    """Return a structured failure and do not read an oversized body."""
+    service.settings.limits.max_body_bytes = 8
+    stream = BytesIO(b"{}")
+    response = create_app(service)(
+        {"CONTENT_LENGTH": length, "wsgi.input": stream, "REQUEST_METHOD": "POST",
+         "PATH_INFO": "/api/settings/merge"}, lambda status, headers: None)
+    assert json.loads(b"".join(response))["error"]["code"] == code
+    if code == "PAYLOAD_TOO_LARGE":
+        assert stream.tell() == 0
+
+
 def test_secret_route_denies_readers(service):
     app = create_app(
         service,

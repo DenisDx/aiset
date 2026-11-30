@@ -35,21 +35,15 @@ def merge(base: Any, update: Any, *, prefer: str = BASE_FIRST) -> Any:
 
 def _merge(base: Any, update: Any, prefer: str) -> Any:
     if isinstance(base, dict) and isinstance(update, dict):
-        merged = dict(base)
+        merged = {
+            key: _merge(value, update[key], prefer) if key in update else _copy(value)
+            for key, value in base.items()
+        }
         for key, value in update.items():
-            if key in merged:
-                merged[key] = _merge(merged[key], value, prefer)
-            else:
+            if key not in base:
                 merged[key] = _copy(value)
         return merged
-    if isinstance(base, dict) != isinstance(update, dict):
-        # A type mismatch is a conflict like any other: the winner is copied.
-        return _copy(base if prefer == BASE_FIRST else update)
-    if isinstance(base, list) or isinstance(update, list) or base != update:
-        if prefer == BASE_FIRST:
-            return _copy(base)
-        return _copy(update)
-    return _copy(base)
+    return _copy(base if prefer == BASE_FIRST else update)
 
 
 def _copy(value: Any) -> Any:

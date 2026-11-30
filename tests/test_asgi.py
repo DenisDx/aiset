@@ -115,6 +115,31 @@ def test_health(asgi_client):
     assert status == 200 and payload["ok"]
 
 
+@pytest.mark.parametrize(("last", "status"), [
+    ({"type": "http.request", "body": b""}, 200),
+    ({"type": "http.request", "body": b" "}, 413),
+    ({"type": "http.disconnect"}, 400),
+])
+def test_chunk_at_body_limit_is_not_a_complete_request(service, last, status):
+    """Even a complete JSON prefix at the limit is not dispatchable until the final chunk."""
+    prefix = b'{"base":1,"update":2}'
+    service.settings.limits.max_body_bytes = len(prefix)
+    app = create_asgi_app(service)
+    messages = iter([{"type": "http.request", "body": prefix, "more_body": True}, last])
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app({"type": "http", "method": "POST", "path": "/api/settings/merge"}, receive, send))
+    assert sent[0]["status"] == status
+    result = json.loads(sent[1]["body"])
+    assert result["ok"] is (status == 200)
+
+
 def test_documents(asgi_client):
     status, payload, _ = asgi_client.get("/api/settings/documents")
     assert status == 200 and payload["documents"] == ["demo"]

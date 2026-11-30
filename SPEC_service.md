@@ -750,7 +750,7 @@ Rules:
   `key_enum`, `key_pattern`).
 - `remove` is refused for required, `const`, and `read_only` nodes and for fixed
   declared children of an object without `additional_children`.
-- `move` takes an array item to another index, carrying its comments with it.
+- `move` takes an array item to another index **in the same array**, carrying its comments with it.
 - `rename` changes one object key in place, keeping the value and its comments
   (one entry, never a `remove` plus an `add`). `to` is the new key, authorized
   like an `add` key (`children`, `additional_children`, `key_enum`,
@@ -763,7 +763,8 @@ Rules:
   parent, and a secret subtree without `settings_edit_secret`; it requires
   `settings_write`. A **union** parent is allowed when no alternative declares
   the key: the key is stray in every shape, so removing it cannot make the value
-  match an alternative worse.
+  match an alternative worse. An undeclared change has no live apply policy:
+  it requires a restart and does not advance the active revision.
 - Every affected path is authorized (secret and read-only descendants included)
   and validated before anything is written.
 - Operations run in order against one candidate document: a later operation sees

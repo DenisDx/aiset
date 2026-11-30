@@ -93,7 +93,9 @@ def resolve_mount(data: Any, mount: str) -> tuple[Any, Any]:
 def _step(container: Any, segment: str, mount: str, position: int) -> Any:
     if segment.startswith("[") and segment.endswith("]"):
         field, _, expected = segment[1:-1].partition("=")
-        container = _identity_index(container, field, expected, mount)
+        if not field or not expected:
+            raise DescriptorError(f"Malformed identity selector {segment!r} in {mount!r}")
+        container = container[_identity_index(container, field, expected, mount)]
     elif isinstance(container, list):
         raise DescriptorError(f"Segment {segment!r} at position {position} requires a selector in {mount!r}")
     elif isinstance(container, dict):
@@ -111,7 +113,7 @@ def _identity_index(container: Any, field: str, expected: str, mount: str) -> in
     matches = [
         index
         for index, item in enumerate(container)
-        if isinstance(item, dict) and str(item.get(field)) == expected
+        if isinstance(item, dict) and field in item and str(item[field]) == expected
     ]
     if not matches:
         raise DescriptorError(f"Selector [{field}={expected}] matches no element in {mount!r}")
@@ -171,7 +173,7 @@ class Config:
         """Load a JSON5/template file into a Config, optionally mounted in a base."""
         settings = settings or Settings()
         store = Store("config", path, settings)
-        data, _, text = store.read()
+        _, revision, text = store.read()
         parsed = Document(text, origin=Path(path).name)
         value = parsed.stored_value(parsed.root)
         if not isinstance(value, dict):
@@ -188,6 +190,7 @@ class Config:
             mount=mount,
         )
         config = cls(value, origin=origin, store=store)
+        config.revision = revision
         if mount:
             config.data = place_mount(value, mount, value)
         return config

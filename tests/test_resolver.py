@@ -126,6 +126,16 @@ def test_number_conversion():
     assert any(issue.rule == "env_conversion" for issue in issues)
 
 
+def test_numeric_env_conversions_use_ascii_decimals():
+    """Reject language-specific digit spellings but allow signed scientific decimals."""
+    for text in ("1_0", "\u0662\u0660"):
+        _, issues = resolve("{number:${N}, real:${N}}", environ={"N": text})
+        assert [(i.path, i.rule) for i in issues] == [
+            ("/number", "env_conversion"), ("/real", "env_conversion")]
+    value, issues = resolve("{real:${N}}", environ={"N": "-.5e+1"})
+    assert not issues and value["real"] == -5.0
+
+
 def test_unquoted_placeholder_requires_env_allowed():
     _, issues = resolve('{ not_allowed: ${VAR} }', environ={"VAR": "x"})
     assert any(issue.rule == "env_not_allowed" for issue in issues)
@@ -168,6 +178,20 @@ def test_effective_at_returns_default_for_absent_leaves():
     descriptor = compile_descriptor(DESCRIPTOR, strict=True)
     value, issues = effective_at(MISSING, node_at(descriptor, "/with_default"), Resolver(environ={}), "/x")
     assert value == "fallback" and not issues
+
+
+def test_array_defaults_and_their_origin_follow_the_positional_hint():
+    """Use the last option for overflow items; explicit values remain file-owned."""
+    descriptor = compile_descriptor("""{descriptor_version:'1.0',root:{
+      type:'array', children_options:[
+        {type:'object',children:{a:{type:'int',default:1}}},
+        {type:'object',children:{b:{type:'int',default:2}}}]}}""")
+    provenance = {}
+    value, issues = build_effective([{}, {}, {"b": 3}], descriptor.root,
+                                    Resolver(environ={}), provenance=provenance)
+    assert not issues and value == [{"a": 1}, {"b": 2}, {"b": 3}]
+    assert provenance == {"/0/a": {"kind": "default"}, "/1/b": {"kind": "default"},
+                          "/2/b": {"kind": "file"}}
 
 
 def test_effective_snapshot_passes_validation():

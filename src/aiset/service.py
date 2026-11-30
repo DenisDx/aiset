@@ -8,6 +8,7 @@ The server is always authoritative: every candidate is fully revalidated here.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import copy
 import hashlib
 import inspect
@@ -48,7 +49,7 @@ from .errors import (
 from .jsonsrc import Document, escape, parse_fragment
 from .pointer import parse_pointer
 from .resolver import MISSING, Resolver, build_effective, effective_at, is_missing
-from .store import Settings, Store, decode, encode, revision_of_bytes
+from .store import CommitReport, Settings, Store, decode, encode, revision_of_bytes
 from .validator import ValueIssue, check_limits, validate_document
 
 LOGGER = logging.getLogger("aiset")
@@ -67,7 +68,6 @@ PERMISSIONS = (
 APPLY_ORDER = {"live": 0, "reload": 1, "restart": 2}
 # A presence query is a diagnostic, not a bulk export of the environment.
 MAX_ENV_NAMES = 64
-BOM = "﻿"
 
 
 @dataclass(frozen=True)
@@ -623,22 +623,7 @@ class Service:
         previous_state = state
         changed_paths = self._changed_paths(state, candidate_text, path)
         self._probe(previous_state, candidate_text, changed_paths)
-
-        with state.registration.store.lock():
-            data, current_revision, current_text = state.registration.store.read()
-            if current_revision != state.revision:
-                raise RevisionConflict(
-                    "The document changed on disk; re-read before saving",
-                    detail=f"disk={current_revision} client={state.revision}",
-                )
-            payload = encode(candidate_text, current_text.startswith(BOM))
-            candidate = Document(candidate_text, origin=state.registration.store.path.name)
-            self._revalidate_locked(state, candidate, principal)
-            report = state.registration.store.write_locked(payload, audit=self._audit)
-            if not report.committed:
-                raise StorageError("The document could not be persisted", detail=report.detail)
-
-        new_state = self._adopt(state, payload)
+        new_state, report = self._commit_candidate(state, candidate_text, principal)
         application_state = self._apply_change(previous_state, new_state, changed_paths)
         self._notify(previous_state, new_state, changed_paths, application_state)
         self._audit(
@@ -798,22 +783,7 @@ class Service:
         previous_state = state
         changed_paths = self._batch_changed_paths(state, candidate_text, operations)
         self._probe(previous_state, candidate_text, changed_paths)
-
-        with state.registration.store.lock():
-            data, current_revision, current_text = state.registration.store.read()
-            if current_revision != state.revision:
-                raise RevisionConflict(
-                    "The document changed on disk; re-read before saving",
-                    detail=f"disk={current_revision} client={state.revision}",
-                )
-            payload = encode(candidate_text, current_text.startswith(BOM))
-            candidate = Document(candidate_text, origin=state.registration.store.path.name)
-            self._revalidate_locked(state, candidate, principal)
-            report = state.registration.store.write_locked(payload, audit=self._audit)
-            if not report.committed:
-                raise StorageError("The document could not be persisted", detail=report.detail)
-
-        new_state = self._adopt(state, payload)
+        new_state, report = self._commit_candidate(state, candidate_text, principal)
         application_state = self._apply_change(previous_state, new_state, changed_paths)
         self._notify(previous_state, new_state, changed_paths, application_state)
         self._audit(
@@ -1012,6 +982,25 @@ class Service:
             raise BadRequest("value_text is required")
 
     # -- candidate pipeline ----------------------------------------------
+    def _commit_candidate(
+        self, state: DocumentState, text: str, principal: Principal
+    ) -> tuple[DocumentState, CommitReport]:
+        """Check and persist the candidate source, returning its adopted state and receipt."""
+        store = state.registration.store
+        with store.lock():
+            data, revision, _ = store.read()
+            if revision != state.revision:
+                raise RevisionConflict(
+                    "The document changed on disk; re-read before saving",
+                    detail=f"disk={revision} client={state.revision}",
+                )
+            payload = encode(text, data.startswith(codecs.BOM_UTF8))
+            self._revalidate_locked(state, Document(text, origin=store.path.name), principal)
+            report = store.write_locked(payload, audit=self._audit)
+            if not report.committed:
+                raise StorageError("The document could not be persisted", detail=report.detail)
+        return self._adopt(state, payload), report
+
     def _prepare(
         self, state: DocumentState, path: str, value_text: str, principal: Principal
     ) -> tuple[str, list[ValueIssue]]:
@@ -1491,9 +1480,9 @@ class Service:
         required = "live"
         for changed in changed_paths:
             node = self._node_for(state.registration, changed, required=False)
-            if node is not None and node.apply in APPLY_ORDER:
-                if APPLY_ORDER[node.apply] > APPLY_ORDER[required]:
-                    required = node.apply
+            policy = node.apply if node is not None else "restart"
+            if APPLY_ORDER[policy] > APPLY_ORDER[required]:
+                required = policy
         failure: Exception | None = None
         if self._application and required in ("live", "reload"):
             for callback in self._application:

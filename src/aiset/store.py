@@ -288,9 +288,8 @@ class Store:
             raise PayloadTooLarge(f"Document exceeds {self.settings.limits.max_file_size} bytes")
         with self.lock():
             current = self.read_bytes() if self.path.exists() else None
-            if expected_revision is not None and current is not None:
-                if revision_of_bytes(current) != expected_revision:
-                    raise StorageError("Source revision changed while the lock was held")
+            if expected_revision is not None and (current is None or revision_of_bytes(current) != expected_revision):
+                raise StorageError("Source revision changed while the lock was held")
             return self.write_locked(data, audit=audit)
 
     def write_unchecked(

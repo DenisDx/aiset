@@ -25,6 +25,9 @@
 
 ## Descriptor diagnostics
 
+The gate also checks the bundled aidir integration descriptor, so host examples
+cannot silently drift outside the supported grammar.
+
 ```sh
 .venv/bin/aiset validate-descriptor examples/descriptor.json5
 .venv/bin/aiset validate-descriptor examples/aiset_descriptor.json5 --strict

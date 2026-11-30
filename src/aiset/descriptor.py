@@ -545,7 +545,8 @@ def _check_envelope(data: dict[str, Any], issues: list[Issue]) -> None:
                     UNKNOWN_PROPERTY,
                     "warning",
                     "/" + key,
-                    "Property is not interpreted by the shared settings library",
+                    "Declare templates with 'typedef' on individual nodes, not a top-level 'typedefs' block"
+                    if key == "typedefs" else "Property is not interpreted by the shared settings library",
                 )
             )
 
@@ -659,6 +660,7 @@ def _check_node(
 ) -> None:
     """Validate one node definition and recurse into its children (4.6.2/4.6.3)."""
     templates = templates or {}
+    first_issue = len(issues)
     if not isinstance(node, dict):
         issues.append(Issue("DESCRIPTOR_STRUCTURE", "error", path, "Node must be an object"))
         return
@@ -734,6 +736,9 @@ def _check_node(
     options = node.get("children_options")
 
     if resolved_type == "object":
+        if "children_options" in node:
+            issues.append(Issue("INVALID_STRUCTURE", "error", f"{path}/children_options",
+                                "children_options is only valid on an array or union"))
         if isinstance(children, dict):
             for label, child in children.items():
                 child_path = f"{path}/children/{label}"
@@ -867,7 +872,7 @@ def _check_node(
                 Issue("INVALID_PATTERN", "error", f"{path}/key_pattern",
                       f"Unsupported pattern: {exc}")
             )
-    if "default" in node:
+    if "default" in node and not any(i.severity == "error" for i in issues[first_issue:]):
         _check_default(node, f"{path}/default", issues, templates)
 
 
@@ -907,7 +912,7 @@ def _check_scalar_constraints(
 
 def _check_env(node: dict[str, Any], path: str, issues: list[Issue]) -> None:
     env = node.get("env")
-    if env is None:
+    if not isinstance(env, dict):
         return
     for key in env:
         if key not in ENV_KEYS:
@@ -1166,7 +1171,8 @@ def expand_templates(
             if key != "typedef"
         }
         node = _merge_template(
-            expand_templates(base, templates, path, keep_typedef=keep_typedef), node
+            expand_templates(base, templates, path, keep_typedef=keep_typedef),
+            {key: value for key, value in node.items() if key != "type"},
         )
     children = node.get("children")
     if isinstance(children, dict):
@@ -1207,25 +1213,28 @@ def _merge_template(base: dict[str, Any], override: dict[str, Any]) -> dict[str,
     never copied over the resolved definition (SPEC.md 4.6.10).
     """
     merged = dict(base)
-    override = {key: value for key, value in override.items() if key != "type"}
     for key, value in override.items():
-        if key in ("children", "children_options") and isinstance(value, (dict, list)) and isinstance(
-            base.get(key), type(value)
-        ):
-            combined = dict(base[key])
-            if key == "children" and is_item_node(combined) and is_item_node(value):
-                combined = _merge_template(combined, value)
-            elif key == "children_options":
-                combined = list(base[key])
-                for index, item in enumerate(value):
-                    if index < len(combined):
-                        combined[index] = _merge_template(combined[index], item)
-                    else:
-                        combined.append(item)
+        original = base.get(key)
+        if key == "children_options" and isinstance(original, list) and isinstance(value, list):
+            options = list(original)
+            for index, item in enumerate(value):
+                if index == len(options):
+                    options.append(item)
+                elif isinstance(options[index], dict) and isinstance(item, dict):
+                    options[index] = _merge_template(options[index], item)
+                else:
+                    options[index] = item
+            merged[key] = options
+        elif key == "children" and isinstance(original, dict) and isinstance(value, dict):
+            if is_item_node(original) and is_item_node(value):
+                merged[key] = _merge_template(original, value)
             else:
+                children = dict(original)
                 for label, child in value.items():
-                    combined[label] = _merge_template(combined[label], child) if label in combined else child
-            merged[key] = combined
+                    if isinstance(children.get(label), dict) and isinstance(child, dict):
+                        child = _merge_template(children[label], child)
+                    children[label] = child
+                merged[key] = children
         else:
             merged[key] = value
     return merged
@@ -1560,7 +1569,11 @@ def node_at(descriptor: "CompiledDescriptor | Node", pointer: str) -> Node | Non
                 child = node.additional_children
             node = child
         elif node.type == "array":
-            node = _array_item_node(node, token)
+            if not token.isascii() or not token.isdecimal() or (token != "0" and token.startswith("0")):
+                return None
+            count = len(node.option_nodes or ())
+            index = int(token) if len(token) <= len(str(count)) else count
+            node = array_item_node(node, index)
             if node is None:
                 return None
         elif node.type == "union":
@@ -1582,16 +1595,8 @@ def _union_child_node(node: Node, token: str) -> Node | None:
     return None
 
 
-def _array_item_node(node: Node, token: str) -> Node | None:
-    """Array item nodes are positional; identity-based editing is a later phase.
-
-    A `children_options` array may hold more items than options; the first
-    option is then the structural hint for the editor, while validation still
-    accepts any alternative.
-    """
-    if not token.isdigit() or (token != "0" and token.startswith("0")):
-        return None
+def array_item_node(node: Node, index: int) -> Node | None:
+    """Return the structural hint for a nonnegative index, repeating the last option."""
     if node.option_nodes is not None:
-        index = min(int(token), len(node.option_nodes) - 1)
-        return node.option_nodes[index] if node.option_nodes else None
+        return node.option_nodes[min(index, len(node.option_nodes) - 1)] if node.option_nodes else None
     return node.item_node

@@ -465,6 +465,37 @@ def test_validate_descriptor_service_operation(principal):
 # -- recovery --------------------------------------------------------------
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_committing_a_bom_document_preserves_all_other_bytes(tmp_path, principal, batch):
+    """Single and staged saves keep BOM, CRLF and lack of final newline."""
+    source = b"\xef\xbb\xbf{\r\n  a: 1,\r\n}"
+    path = tmp_path / "bom.json5"
+    path.write_bytes(source)
+    service = Service()
+    service.register("bom", path, "{descriptor_version:'1.0',root:{type:'object',children:{a:{type:'int'}}}}")
+    before = service.load("bom", principal=principal)
+    opts = dict(principal=principal, expected_revision=before.revision,
+                expected_descriptor_revision=before.descriptor_revision)
+    if batch:
+        service.apply_operations("bom", [{"op": "set", "path": "/a", "value_text": "2"}], **opts)
+    else:
+        service.set("bom", "/a", "2", **opts)
+    assert path.read_bytes() == source.replace(b"a: 1", b"a: 2")
+
+
+def test_drop_of_an_undeclared_field_does_not_activate_a_revision(tmp_path, principal):
+    """A repair without a governing apply policy requires a restart."""
+    service = Service()
+    path = copy_config(tmp_path, "{extra:1}")
+    service.register("doc", path, "{descriptor_version:'1.0',root:{type:'object'}}")
+    before = service.load("doc", principal=principal)
+    result = service.apply_operations("doc", [{"op": "drop", "path": "/extra"}],
+                                      principal=principal, expected_revision=before.revision,
+                                      expected_descriptor_revision=before.descriptor_revision)
+    assert result.stored and result.application_state == "restart_required"
+    assert result.active_revision == before.revision != result.revision
+
+
 def test_lkg_fallback_on_load(tmp_path, resolver, principal):
     path = copy_config(tmp_path, DEMO_CONFIG)
     service = Service(Settings(backup_depth=3))

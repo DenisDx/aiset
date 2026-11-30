@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from .descriptor import Node
+from .descriptor import Node, array_item_node
 from .jsonsrc import ArrayNode, ObjectNode, TemplateNode
 from .pointer import unescape_token
 from .resolver import MISSING, effective_at
@@ -343,7 +343,7 @@ class _TreeBuilder:
             out.append(
                 self.build(
                     item_path,
-                    descriptor.item_node,
+                    array_item_node(descriptor, index),
                     item.node,
                     editable=editable,
                     comments=item.leading,

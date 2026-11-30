@@ -52,6 +52,16 @@ def test_missing_revision_writes_anyway(tmp_path):
     assert report.committed
 
 
+def test_expected_revision_does_not_recreate_a_deleted_file(tmp_path):
+    """A missing target cannot satisfy a precondition on existing bytes."""
+    store = make_store(tmp_path)
+    _, revision, _ = store.read()
+    store.path.unlink()
+    with pytest.raises(StorageError):
+        store.write(b"{a:2}", expected_revision=revision)
+    assert not store.path.exists()
+
+
 def test_lock_is_exclusive(tmp_path):
     store = make_store(tmp_path, lock_timeout_seconds=0.2)
     with store.lock():

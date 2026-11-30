@@ -244,6 +244,10 @@ Resolution is single-pass, environment values are data, and `env.allowed` gates
 resolution. The browser never receives environment values; server validation is
 authoritative.
 
+Numeric environment conversions use ASCII decimal digits: `int` accepts an
+optional sign; `number` also accepts a fraction and an exponent. Underscore
+separators and non-ASCII digits result in an `env_conversion` issue.
+
 Hosts that currently behave differently are brought into line during
 integration: aidir substitutes before parsing and adopts source-preserving
 editing; aibt consults `.env` before the process environment and reverses it;

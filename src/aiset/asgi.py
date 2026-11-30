@@ -26,7 +26,8 @@ import io
 from pathlib import Path
 from typing import Any, Awaitable, Callable, MutableMapping
 
-from .httpd import _build_dispatcher, _Request
+from .errors import BadRequest, PayloadTooLarge
+from .httpd import _build_dispatcher, _Request, _json
 from .service import Principal, Service
 
 Scope = MutableMapping[str, Any]
@@ -39,20 +40,21 @@ DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024
 async def read_body(receive: Receive, limit: int) -> bytes:
     """Read one request body, stopping at `limit` bytes.
 
-    The limit mirrors `Limits.max_body_bytes`: a body that exceeds it is read up
-    to the limit and then refused with 413 by the service layer, so a huge
-    upload is never accumulated in memory.
+    Raise a request error for an incomplete or oversized body; never dispatch
+    a truncated prefix.
     """
     chunks: list[bytes] = []
     total = 0
     while True:
         message = await receive()
         if message.get("type") != "http.request":
-            break
+            raise BadRequest("Incomplete request body")
         chunk = message.get("body", b"")
         total += len(chunk)
+        if total > limit:
+            raise PayloadTooLarge(f"Request body exceeds {limit} bytes")
         chunks.append(chunk)
-        if total >= limit or not message.get("more_body", False):
+        if not message.get("more_body", False):
             break
     return b"".join(chunks)
 
@@ -162,17 +164,6 @@ def create_asgi_app(
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":  # pragma: no cover - websockets are not handled
             raise RuntimeError(f"create_asgi_app handles http requests, got {scope['type']!r}")
-        body = await read_body(receive, service.settings.limits.max_body_bytes)
-        environ = build_environ(scope, body)
-        request = _Request(
-            method=environ["REQUEST_METHOD"],
-            path=environ["PATH_INFO"],
-            query=environ["QUERY_STRING"],
-            body=body,
-            environ=environ,
-            scope=scope,
-            principal=await resolve_from_scope(scope),
-        )
         captured: dict[str, Any] = {}
 
         def start_response(status: str, headers: list[tuple[str, str]], exc_info=None) -> None:
@@ -181,21 +172,24 @@ def create_asgi_app(
             captured["status"] = status
             captured["headers"] = headers
 
-        def run() -> tuple[str, list[tuple[bytes, bytes]], bytes]:
-            chunks = list(dispatch(request, start_response))
-            status = captured.get("status", "500 Internal Server Error")
-            headers = [
-                (str(name).encode("latin1"), str(value).encode("latin1"))
-                for name, value in captured.get("headers", [])
-            ]
-            return status, headers, b"".join(chunks)
-
-        status, headers, payload = await _offload(run)
+        try:
+            body = await read_body(receive, service.settings.limits.max_body_bytes)
+        except (BadRequest, PayloadTooLarge) as exc:
+            payload = b"".join(_json(start_response, exc.http_status, exc.to_envelope()))
+        else:
+            environ = build_environ(scope, body)
+            request = _Request(
+                method=environ["REQUEST_METHOD"], path=environ["PATH_INFO"],
+                query=environ["QUERY_STRING"], body=body, environ=environ, scope=scope,
+                principal=await resolve_from_scope(scope),
+            )
+            payload = await _offload(lambda: b"".join(dispatch(request, start_response)))
         await send(
             {
                 "type": "http.response.start",
-                "status": int(status.split(" ", 1)[0]),
-                "headers": headers,
+                "status": int(captured["status"].split(" ", 1)[0]),
+                "headers": [(name.encode("latin1"), value.encode("latin1"))
+                            for name, value in captured["headers"]],
             }
         )
         await send({"type": "http.response.body", "body": payload})

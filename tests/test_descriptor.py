@@ -616,6 +616,40 @@ def test_a_union_template_supplies_its_own_children_options():
     assert diagnostic.valid, diagnostic.issues
 
 
+def test_union_template_overrides_options_positionally():
+    """A shorter override merges object children and keeps the remaining option."""
+    source = """{descriptor_version:'1.0', root:{type:'object', children:{
+      t:{type:'union', typedef:'pair', children_options:[
+        {type:'object', children:{a:{type:'int'}}}, {type:'bool'}]},
+      u:{type:'pair', children_options:[{type:'object', children:{b:{type:'int'}}}]}
+    }}}"""
+    options = compile_descriptor(source, strict=True).root.children["u"].option_nodes
+    assert set(options[0].children) == {"a", "b"}
+    assert options[1].type == "bool"
+    invalid = source.replace("{type:'object', children:{b:{type:'int'}}}", "false")
+    assert not validate_descriptor(invalid, mode="strict").valid
+    misplaced = source.replace("type:'union', typedef:'pair'", "type:'object', typedef:'pair'")
+    assert {i.path for i in validate_descriptor(misplaced).issues} == {
+        "/root/children/t/children_options", "/root/children/u/children_options"}
+
+
+@pytest.mark.parametrize("env", ["1", "'allowed'", "['allowed']"])
+def test_non_object_env_with_default_is_a_positioned_error(env):
+    """A malformed env must not reach either template lookup or default validation."""
+    source = MINIMAL.replace('a: { type:', f'a: {{ env: {env}, default: "a", type:')
+    diagnostic = validate_descriptor(source, mode="strict")
+    assert not diagnostic.valid
+    assert any(i.path == "/root/children/a/env" and i.line for i in diagnostic.issues)
+
+
+def test_typedefs_envelope_hint_keeps_strictness():
+    """Explain the supported declaration without accepting a new envelope key."""
+    source = MINIMAL.replace("root:", "typedefs: {}, root:")
+    warning, = validate_descriptor(source).issues
+    assert warning.path == "/typedefs" and "'typedef' on individual nodes" in warning.message
+    assert not validate_descriptor(source, mode="strict").valid
+
+
 def test_a_misplaced_constraint_is_reported_once():
     source = MINIMAL.replace('a: { type: "string" }', 'a: { type: "any", minimum: 1 }')
     issues = [issue for issue in validate_descriptor(source).issues

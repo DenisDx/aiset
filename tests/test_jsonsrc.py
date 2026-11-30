@@ -315,3 +315,53 @@ def test_add_to_an_array_reports_the_real_reason():
     with pytest.raises(PathError) as existing_index:
         Document("{a: [1, 2]}").apply_add("/a/0", "9")
     assert "append token" in str(existing_index.value).lower()
+
+
+@pytest.mark.parametrize("tail", [" /* keep */ ", " /* keep */\n", " // keep\r\n",
+                                  ", /* keep */ ", ", // keep\n", "\n  /* keep */\n", ","])
+@pytest.mark.parametrize("array", [False, True])
+def test_append_separates_values_without_moving_comments(array, tail):
+    """Reparse the edit and check the separator and original comment bytes."""
+    source = "[1" + tail + "]" if array else "{a:1" + tail + "}"
+    after = Document(source).apply_add("/-" if array else "/b", "2")
+    parsed = Document(after)
+    assert parsed.stored_value(parsed.root) == ([1, 2] if array else {"a": 1, "b": 2})
+    assert [c.text for c in parsed.comments] == [c.text for c in Document(source).comments]
+    if "keep" in tail and not tail.startswith("\n"):
+        assert after.index(",") < after.index("keep") < after.index("2")
+    if array and tail == ",":
+        assert after == "[1, 2,]"
+
+
+def test_append_to_empty_commented_containers():
+    """Preserve opening comments when adding the first array item or object key."""
+    for source, path in [("[ /* keep */ ]", "/-"), ("{ /* keep */ }", "/a")]:
+        parsed = Document(Document(source).apply_add(path, "1"))
+        assert [c.text for c in parsed.comments] == ["/* keep */"]
+        assert parsed.stored_value(parsed.root) in ([1], {"a": 1})
+
+
+def test_move_cannot_reorder_the_wrong_array():
+    """Reject a target in a different container, even at a valid source index."""
+    with pytest.raises(PathError, match="same array"):
+        Document("{a:[1,2],b:[3,4]}").apply_move("/a/0", "/b/1")
+
+
+def test_move_preserves_separator_before_inline_comment():
+    """Keep the original trailing-comma style and the moved item's comment."""
+    after = Document("[1, 2, /* second */]").apply_move("/1", "/0")
+    assert after == "[2, /* second */ 1,]"
+    assert Document(after).find("/0").value == 2
+
+
+@pytest.mark.parametrize(("source", "pointer", "expected"), [
+    ("{a:1, /* first, keep */ b:2}", "/b", {"a": 1}),
+    ("[1, /* first, keep */ 2]", "/1", [1]),
+    ("[1, /* removed */ 2, /* first, keep */ 3]", "/0", [2, 3]),
+    ("{a:1, /* removed */ b:2, /* first, keep */ c:3}", "/a", {"b": 2, "c": 3}),
+])
+def test_remove_uses_parsed_separators_and_keeps_sibling_comments(source, pointer, expected):
+    """Remove only the target and its own trivia, never a sibling's comment."""
+    parsed = Document(Document(source).apply_remove(pointer))
+    assert parsed.stored_value(parsed.root) == expected
+    assert [c.text for c in parsed.comments] == ["/* first, keep */"]

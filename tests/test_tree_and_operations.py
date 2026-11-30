@@ -276,6 +276,20 @@ def test_tree_reports_absent_leaf(service, principal):
     assert tree["node"]["value_text"] is None
 
 
+def test_heterogeneous_array_tree_uses_the_positional_field(tmp_path, principal):
+    """A full snapshot and a direct subtree read describe the same array items."""
+    path = tmp_path / "list.json5"
+    path.write_text("{list:[1,'a','b']}", encoding="utf-8")
+    service = Service()
+    service.register("list", path, """{descriptor_version:'1.0',root:{type:'object',children:{
+      list:{type:'array',children_options:[{type:'int'}, {type:'string'}]}}}}""")
+    items = service.tree("list", "/list", principal=principal)["node"]["items"]
+    assert [item["type"] for item in items] == ["int", "string", "string"]
+    for item in items:
+        direct = service.tree("list", item["path"], principal=principal)["node"]
+        assert item["field"] == direct["field"]
+
+
 def _flatten(node: dict) -> list[dict]:
     out = [node]
     for child in node.get("children", []) + node.get("items", []):

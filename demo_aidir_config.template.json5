@@ -493,7 +493,7 @@
             type: "object",
             additional_children: {
               type: "object",
-              additional_children: { description: "free-form middleware config" },
+              additional_children: { type: "any", description: "free-form middleware config" },
             },
             key_pattern: "^[a-zA-Z][a-zA-Z0-9_]*$",
           },

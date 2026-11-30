@@ -74,11 +74,15 @@ def create_app(
     )
 
     def app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        try:
+            body = _wsgi_body(environ, service.settings.limits.max_body_bytes)
+        except (BadRequest, PayloadTooLarge) as exc:
+            return _json(start_response, exc.http_status, exc.to_envelope())
         request = _Request(
             method=environ.get("REQUEST_METHOD", "GET").upper(),
             path=environ.get("PATH_INFO", "") or "/",
             query=environ.get("QUERY_STRING", ""),
-            body=_wsgi_body(environ),
+            body=body,
             environ=environ,
         )
         return dispatch(request, start_response)
@@ -164,16 +168,23 @@ def _build_dispatcher(
     return dispatch
 
 
-def _wsgi_body(environ: dict[str, Any]) -> bytes:
-    """Read the request body a WSGI server has already placed in the environ."""
+def _wsgi_body(environ: dict[str, Any], limit: int) -> bytes:
+    """Read the declared body, rejecting invalid or oversized lengths before I/O."""
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
-    except ValueError:
+    except (TypeError, ValueError):
         raise BadRequest("Invalid Content-Length") from None
+    if length < 0:
+        raise BadRequest("Invalid Content-Length")
+    if length > limit:
+        raise PayloadTooLarge(f"Request body exceeds {limit} bytes")
     stream = environ.get("wsgi.input")
-    if stream is None or length <= 0:
+    if length == 0:
         return b""
-    return stream.read(length)
+    body = stream.read(length) if stream is not None else b""
+    if len(body) != length:
+        raise BadRequest("Incomplete request body")
+    return body
 
 
 # --------------------------------------------------------------------------
@@ -309,7 +320,7 @@ def _handle_api(
         payload = _body(request, service)
         if "base" not in payload or "update" not in payload:
             raise BadRequest("merge requires 'base' and 'update'")
-        prefer = str(payload.get("prefer") or "base")
+        prefer = payload.get("prefer", "base")
         if prefer not in PREFERENCES:
             raise BadRequest(f"'prefer' must be one of {list(PREFERENCES)}, got {prefer!r}")
         return _json(
@@ -346,8 +357,6 @@ def _body(request: _Request, service: Service) -> dict[str, Any]:
     if len(request.body) > service.settings.limits.max_body_bytes:
         raise PayloadTooLarge(f"Request body exceeds {service.settings.limits.max_body_bytes} bytes")
     raw = request.body
-    if len(raw) > service.settings.limits.max_body_bytes:
-        raise PayloadTooLarge("Request body is too large")
     if not raw:
         return {}
     try:

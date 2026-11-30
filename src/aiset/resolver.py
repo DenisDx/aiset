@@ -14,12 +14,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
-from .descriptor import Node
+from .descriptor import Node, array_item_node
 from .jsonsrc import TemplateRef
 from .validator import MAX_EXACT_INT, MIN_EXACT_INT, ValueIssue
 
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_INTEGER_RE = re.compile(r"[+-]?[0-9]+")
+_DECIMAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 @dataclass
@@ -110,7 +112,7 @@ def resolve_value(
         }
     if isinstance(value, list) and node is not None:
         return [
-            resolve_value(item, _array_item_node(node, index), resolver,
+            resolve_value(item, array_item_node(node, index), resolver,
                           f"{path}/{index}", issues, provenance=provenance)
             for index, item in enumerate(value)
         ]
@@ -120,7 +122,7 @@ def resolve_value(
 
 def _record_file(value: Any, path: str, provenance: dict[str, Any] | None) -> None:
     if provenance is not None and path:
-        provenance[path] = {"kind": "file"}
+        provenance.setdefault(path, {"kind": "file"})
 
 
 def _object_child_node(node: Node, key: str, value: Any) -> Node | None:
@@ -128,7 +130,7 @@ def _object_child_node(node: Node, key: str, value: Any) -> Node | None:
 
     A `union` node carries its shapes in `children_options`, so an object member
     whose type is a union has to be resolved through them. The rule mirrors the
-    array rule (`_array_item_node` takes `option_nodes[0]`): among the
+    array rule in treating selection as a resolution hint: among the
     alternatives that declare the key, the one whose declared type fits the
     stored value wins, and the first declared one is the fallback. Validation
     stays authoritative: `_validate_union` still checks the value against every
@@ -155,21 +157,6 @@ def _object_child_node(node: Node, key: str, value: Any) -> Node | None:
     if node.key_enum and key not in node.key_enum:
         return None
     return node.additional_children
-
-
-def _array_item_node(node: Node, index: int) -> Node | None:
-    """Node that governs one item of an array.
-
-    `children_options` describes heterogeneous items positionally, so item `i`
-    is resolved with alternative `i` when one exists and with the first
-    alternative otherwise. Validation accepts any alternative and reports one
-    issue when none fits, so this is a resolution hint, not a rule.
-    """
-    if node.option_nodes is not None:
-        if not node.option_nodes:
-            return None
-        return node.option_nodes[min(index, len(node.option_nodes) - 1)]
-    return node.item_node
 
 
 def _shape_of(value: Any) -> str:
@@ -255,12 +242,14 @@ def _convert(value: str, node: Node, path: str, issues: list[ValueIssue], *, con
     try:
         number: int | float
         if convert == "int":
-            if not re.fullmatch(r"[+-]?\d+", text):
+            if not _INTEGER_RE.fullmatch(text):
                 raise ValueError("not an integer")
             number = int(text)
             if not MIN_EXACT_INT <= number <= MAX_EXACT_INT:
                 raise ValueError("outside the exact integer range")
         else:
+            if not _DECIMAL_RE.fullmatch(text):
+                raise ValueError("not a decimal number")
             number = float(text)
             if number != number or number in (float("inf"), float("-inf")):
                 raise ValueError("not finite")
@@ -345,16 +334,10 @@ def _with_defaults(
         return result
     if isinstance(stored, list) and node.type == "array":
         return [
-            _with_defaults(item, _item_node(node, index), f"{path}/{index}", issues, provenance)
+            _with_defaults(item, array_item_node(node, index), f"{path}/{index}", issues, provenance)
             for index, item in enumerate(stored)
         ]
     return stored
-
-
-def _item_node(node: Node, index: int) -> Node | None:
-    if node.option_nodes:
-        return node.option_nodes[0]
-    return node.item_node
 
 
 class _Missing:

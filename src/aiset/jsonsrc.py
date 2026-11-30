@@ -68,7 +68,8 @@ class Node:
         yield self
 
     def has_template(self) -> bool:
-        return any(node.has_template() for node in self.descendants() if node is not self)
+        return any(isinstance(node, TemplateNode) or (isinstance(node, StringNode) and node.templates)
+                   for node in self.descendants())
 
     def has_comments(self) -> bool:
         """Structural flag; exact comment detection needs the document."""
@@ -288,7 +289,6 @@ class _Parser:
     def parse_document_value(self) -> Node:
         self.document_comments = self.skip_trivia()
         node = self.parse_value()
-        node.opening_comments = self.document_comments
         self.document_trailing = self.skip_trivia()
         self.skip_whitespace()
         if self.pos < len(self.text):
@@ -669,42 +669,28 @@ class Document:
         parent, token = self.find_parent(pointer)
         if isinstance(parent, ArrayNode):
             index = self._array_index(parent, token, pointer)
-            item = parent.items[index]
-            start = _line_start(
-                self.text, item.leading[0].start if item.leading else item.node.start
-            )
-            end = _item_end(item)
-            last = index == len(parent.items) - 1
-            if last and len(parent.items) > 1:
-                # The preceding separator is the one that disappears with the item.
-                start = _absorb_previous_separator(self.text, start, parent.start)
-                return self._splice(start, end, "")
-            if item.comma_pos is not None:
-                end = item.comma_pos + 1
-            elif not last:
-                end = _after_comma(self.text, end)
-            start, end = _tidy_inline(self.text, start, end)
-            return self._splice(start, _extend_line(self.text, end), "")
-        if isinstance(parent, ObjectNode):
-            member = parent.member(token)
-            if member is None:
+            entries = parent.items
+            entry = entries[index]
+            start = entry.leading[0].start if entry.leading else entry.node.start
+        elif isinstance(parent, ObjectNode):
+            index = index_of_member(parent, token)
+            if index < 0:
                 raise PathError(f"Missing object key {token!r}")
-            start = _line_start(
-                self.text, member.leading[0].start if member.leading else member.key_start
-            )
-            end = _member_end(member)
-            position = index_of_member(parent, token)
-            last = position == len(parent.members) - 1
-            if last and len(parent.members) > 1:
-                start = _absorb_previous_separator(self.text, start, parent.start)
-                return self._splice(start, end, "")
-            if member.comma_pos is not None:
-                end = member.comma_pos + 1
-            elif not last:
-                end = _after_comma(self.text, end)
-            start, end = _tidy_inline(self.text, start, end)
-            return self._splice(start, _extend_line(self.text, end), "")
-        raise PathError(f"Path {pointer!r} does not address a container")
+            entries = parent.members
+            entry = entries[index]
+            start = _member_start(entry)
+        else:
+            raise PathError(f"Path {pointer!r} does not address a container")
+        start = _line_start(self.text, start)
+        end = _entry_end(entry)
+        if entry.comma_pos is not None:
+            end = max(end, entry.comma_pos + 1)
+        elif index == len(entries) - 1 and index > 0:
+            comma = entries[index - 1].comma_pos
+            if comma is not None and not self.text[comma + 1:start].strip():
+                return self._splice(comma, end, "")
+        start, end = _tidy_inline(self.text, start, end)
+        return self._splice(start, _extend_line(self.text, end), "")
 
     def apply_move(self, source: str, target: str) -> str:
         """Move one array item, taking its attached comments with it."""
@@ -712,7 +698,9 @@ class Document:
         if not isinstance(parent_pointer, ArrayNode):
             raise PathError("Only array items can be moved")
         index = self._array_index(parent_pointer, token, source)
-        _, target_token = self.find_parent(target)
+        target_parent, target_token = self.find_parent(target)
+        if target_parent is not parent_pointer:
+            raise PathError("A move must reorder items within the same array")
         position = self._array_index(parent_pointer, target_token, target, allow_end=True)
         blocks = [block_of(self, entry) for entry in parent_pointer.items]
         moved = blocks.pop(index)
@@ -757,48 +745,26 @@ class Document:
         """Append one item using the array's own layout and comma style."""
         base_indent = self.base_indent_at(parent.start)
         unit = self._indent_unit(parent)
-        multiline = "\n" in self.source_of(parent)
         block = reindent(fragment.source_of(fragment.root), base_indent + unit)
-        if not multiline:
-            if not parent.items:
-                return self._splice(parent.start + 1, parent.end - 1, block)
-            at = _before_close(parent)
-            return self._splice(at, at, f", {block}")
-        entry_indent = _inner_indent(self, parent, base_indent, unit)
-        keep_comma = bool(parent.items) and _has_trailing_comma(
-            self.text, _item_end(parent.items[-1])
-        )
-        entry = entry_indent + block
-        if not parent.items:
-            at = _after_open(parent)
-            return self._splice(at, at, "\n" + entry + ("," if keep_comma else ""))
-        last = parent.items[-1]
-        if last.comma_pos is not None:
-            # Insert after the item and its comments so trailing trivia stays put.
-            at = max(last.comma_pos + 1, _item_end(last))
-            return self._splice(at, at, "\n" + entry + ",")
-        at = _item_end(last)
-        return self._splice(at, at, ",\n" + entry)
+        return self._append_entry(parent, block, base_indent, unit)
 
     def _render_array_body(
-        self, parent: ArrayNode, blocks: list[tuple[str, int | None]], base_indent: str, unit: str
+        self, parent: ArrayNode, blocks: list[tuple[str, str]], base_indent: str, unit: str
     ) -> str:
-        keep_comma = bool(parent.items) and _has_trailing_comma(
-            self.text, _item_end(parent.items[-1])
-        )
+        keep_comma = bool(parent.items) and parent.items[-1].comma_pos is not None
         if not blocks:
             return "[]" if not parent.opening_comments and not parent.block_end else self._render_array_tail(parent, base_indent)
         if "\n" not in self.source_of(parent):
             # An inline array keeps its inline layout.
             last_index = len(blocks) - 1
             parts = [
-                _with_separator(block, keep_comma and index == last_index)
+                _with_separator(block, keep_comma or index != last_index)
                 for index, block in enumerate(blocks)
             ]
             opening_comments = [c for c in parent.opening_comments if c.start > parent.start]
             opening = (" ".join(c.text for c in opening_comments) + " ") if opening_comments else ""
             tail = (" " + " ".join(c.text for c in parent.block_end)) if parent.block_end else ""
-            return "[" + opening + ", ".join(parts) + tail + "]"
+            return "[" + opening + " ".join(parts) + tail + "]"
         entry_indent = _inner_indent(self, parent, base_indent, unit)
         lines = ["["]
         opening_comments = [c for c in parent.opening_comments if c.start > parent.start]
@@ -945,30 +911,33 @@ class Document:
         submitted = fragment.root
         key_text = key_source(label)
         base_indent = self.base_indent_at(parent.start)
-        multiline = "\n" in self.source_of(parent)
         unit = self._indent_unit(parent)
         value_text = reindent(fragment.source_of(submitted), base_indent + unit)
+        return self._append_entry(parent, f"{key_text}: {value_text}", base_indent, unit)
+
+    def _append_entry(
+        self, parent: ObjectNode | ArrayNode, entry: str, base_indent: str, unit: str
+    ) -> str:
+        """Insert a rendered entry; separate at the value, not after its comments."""
+        body = self.source_of(parent)
+        multiline = "\n" in body
+        separator = " "
         if multiline:
-            inner_indent = _inner_indent(self, parent, base_indent, unit)
-            entry = f"{inner_indent}{key_text}: {value_text}"
-            if not parent.members:
-                return self._splice(_after_open(parent), _after_open(parent), "\n" + entry)
-            last = parent.members[-1]
-            if last.comma_pos is None:
-                at = _member_end(last)
-                return self._splice(at, at, ",\n" + entry)
-            # Insert after the member and its comments so trailing trivia stays put.
-            at = max(last.comma_pos + 1, _member_end(last))
-            return self._splice(at, at, "\n" + entry + ",")
-        entry = f"{key_text}: {value_text}"
-        if not parent.members:
-            return self._splice(parent.start + 1, parent.end - 1, entry)
-        last = parent.members[-1]
+            newline = "\r\n" if "\r\n" in body else "\n"
+            separator = newline + _inner_indent(self, parent, base_indent, unit)
+        entries = parent.members if isinstance(parent, ObjectNode) else parent.items
+        if not entries:
+            at = _after_open(parent) if multiline else parent.end - 1
+            prefix = separator if multiline or self.text[at - 1] == "/" else ""
+            return self._splice(at, at, prefix + entry)
+        last = entries[-1]
+        end = _entry_end(last)
         if last.comma_pos is not None:
-            at = max(last.comma_pos + 1, _member_end(last))
-            return self._splice(at, at, f" {entry}")
-        at = _member_end(last)
-        return self._splice(at, at, f", {entry}")
+            at = max(last.comma_pos + 1, end)
+            suffix = "," if multiline or isinstance(parent, ArrayNode) else ""
+            return self._splice(at, at, separator + entry + suffix)
+        trivia = self.text[last.node.end:end]
+        return self._splice(last.node.end, end, "," + trivia + separator + entry)
 
     def _splice(self, start: int, end: int, replacement: str) -> str:
         return self.text[:start] + replacement + self.text[end:]
@@ -1053,7 +1022,7 @@ def deindent(text: str, amount: int) -> str:
     return "\n".join(out)
 
 
-def _after_open(parent: ObjectNode) -> int:
+def _after_open(parent: ObjectNode | ArrayNode) -> int:
     """Position right after '{' plus its same-line comments."""
     offset = parent.start + 1
     for comment in parent.opening_comments:
@@ -1061,16 +1030,10 @@ def _after_open(parent: ObjectNode) -> int:
     return offset
 
 
-def _before_close(parent: ObjectNode) -> int:
-    close = parent.end - 1
-    for comment in parent.block_end:
-        close = min(close, comment.start)
-    return close
-
-
-def _item_end(item: Item) -> int:
-    offset = item.node.end
-    for comment in item.trailing:
+def _entry_end(entry: Item | Member) -> int:
+    """Return the end of the value or its last attached comment, whichever is later."""
+    offset = entry.node.end
+    for comment in entry.trailing:
         offset = max(offset, comment.end)
     return offset
 
@@ -1106,14 +1069,6 @@ def _line_start(text: str, offset: int) -> int:
     return line_start if text[line_start:offset].strip() == "" else offset
 
 
-def _absorb_previous_separator(text: str, start: int, container_start: int) -> int:
-    """Use the comma before a removed last item instead of leaving a gap."""
-    position = text.rfind(",", container_start, start)
-    if position < 0:
-        return start
-    return _absorb_previous_space(text, position)
-
-
 def _tidy_inline(text: str, start: int, end: int) -> tuple[int, int]:
     """Drop the separator space an inline removal leaves behind."""
     start = _absorb_previous_space(text, start)
@@ -1135,26 +1090,6 @@ def _extend_line(text: str, offset: int) -> int:
     newline = text.find("\n", offset)
     if newline >= 0 and text[offset:newline].strip() == "":
         return newline + 1
-    return offset
-
-
-def _has_trailing_comma(text: str, offset: int) -> bool:
-    return _after_comma(text, offset) > offset
-
-
-def _after_comma(text: str, offset: int) -> int:
-    probe = offset
-    while probe < len(text) and text[probe] in " \t":
-        probe += 1
-    if probe < len(text) and text[probe] == ",":
-        return probe + 1
-    return offset
-
-
-def _member_end(member: Member) -> int:
-    offset = member.node.end
-    for comment in member.trailing:
-        offset = max(offset, comment.end)
     return offset
 
 
