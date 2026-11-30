@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .descriptor import Node, array_item_node
 from .jsonsrc import ArrayNode, ObjectNode, TemplateNode
@@ -64,13 +64,16 @@ def build_tree(
     can_read_secret: bool = True,
     limits: Limits | None = None,
     locale: str | None = None,
+    translator: Callable[[str, str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Build the tree payload for one revision of one document."""
     limits = limits or Limits()
     registration: DocumentRegistration = state.registration
     root = state.document.find(path)
     node = _node_at(registration, path)
-    builder = _TreeBuilder(state, view, can_read_secret, limits, locale)
+    builder = _TreeBuilder(
+        state, view, can_read_secret, limits, locale, translator
+    )
     payload: dict[str, Any] = {
         "document": registration.document_id,
         "path": path,
@@ -96,12 +99,14 @@ class _TreeBuilder:
         can_read_secret: bool,
         limits: Limits,
         locale: str | None = None,
+        translator: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self.state = state
         self.view = view
         self.can_read_secret = can_read_secret
         self.limits = limits
         self.locale = locale
+        self.translator = translator
 
     # -- public ----------------------------------------------------------
     def build(
@@ -144,8 +149,8 @@ class _TreeBuilder:
                 )
                 origin = _origin_of(provenance, path, self.state.provenance)
 
-        if node is not None and not self.can_read_secret and self._subtree_has_secret(node):
-            # A fragment containing an inaccessible secret is denied, not redacted.
+        if node is not None and not self.can_read_secret and node.secret:
+            # This secret row is denied; permitted siblings remain traversable.
             denied = True
 
         # The alternative a union value validated as. Its shape owns the
@@ -157,6 +162,12 @@ class _TreeBuilder:
             matched_option = _matched_option(stored, node, path, self.limits)
             if matched_option is not None:
                 active_option = node.option_nodes[matched_option]
+        if (
+            active_option is not None
+            and not self.can_read_secret
+            and self._subtree_has_secret(active_option)
+        ):
+            denied = True
 
         kind = kind_hint or _kind_of(self.state.registration, node, path)
         if active_option is not None and active_option.type in ("object", "array"):
@@ -165,8 +176,13 @@ class _TreeBuilder:
         capabilities = self._capabilities(
             path, capability_node, cst, kind=kind, editable=editable, denied=denied
         )
-        if node is not None and node.read_only:
+        if node is not None and node.read_only and cst is not None:
             capabilities["edit"] = False
+            capabilities["add_child"] = False
+            capabilities["add"] = False
+        if node is not None and node.const is not None and cst is not None:
+            for action in ("edit", "add", "remove", "reorder", "add_child", "remove_child"):
+                capabilities[action] = False
         notes = [text for text in (_comment_text(c) for c in comments) if text]
         entry: dict[str, Any] = {
             "path": path,
@@ -183,14 +199,19 @@ class _TreeBuilder:
             entry["value_text"] = value_text
             if self.view == "effective":
                 entry["effective"] = effective
-        if notes:
+        if notes and not denied:
             # Comments of the source file: the only place that explains why a
             # value is written the way it is.
             entry["comments"] = notes
         if default_applied:
             entry["default_applied"] = True
         if node is not None:
-            entry["field"] = node.describe(locale=self.locale, include_localized=True)
+            entry["field"] = node.describe(
+                locale=self.locale,
+                translator=self.translator,
+                include_localized=True,
+                redact_secrets=not self.can_read_secret,
+            )
             entry["apply"] = node.apply
             entry["type"] = node.type
             if matched_option is not None:
@@ -205,7 +226,10 @@ class _TreeBuilder:
             entry["template"] = {"name": cst.name, "default": cst.default}
         if node is not None and node.additional_children is not None:
             entry["additional_child"] = node.additional_children.describe(
-                locale=self.locale, include_localized=True
+                locale=self.locale,
+                translator=self.translator,
+                include_localized=True,
+                redact_secrets=not self.can_read_secret,
             )
         entry["children"] = self._children(
             path, node, cst, editable=editable, active=active_option
@@ -243,7 +267,7 @@ class _TreeBuilder:
             return caps.to_dict()
         parent_path, _, token = _split(path)
         parent_node = _node_at(self.state.registration, parent_path) if parent_path is not None else None
-        caps.edit = bool(editable and not denied and not node.read_only)
+        caps.edit = bool(editable and not denied and (not node.read_only or cst is None))
         if not denied and self._subtree_has_secret(node) and not self.can_read_secret:
             caps.edit = False
         if kind == "array_item":
@@ -260,11 +284,23 @@ class _TreeBuilder:
             caps.remove = (
                 not denied
                 and not node.read_only
+                and not node.required
+                and node.const is None
                 and _array_item_removable(parent_node, self.state.document.find(path))
             )
         elif node.type == "object":
-            caps.add_child = not denied and not node.read_only and bool(
-                node.additional_children is not None or node.children
+            existing = (
+                {member.label for member in cst.members}
+                if isinstance(cst, ObjectNode)
+                else set()
+            )
+            caps.add_child = (
+                not denied
+                and not node.read_only
+                and (
+                    node.additional_children is not None
+                    or any(name not in existing for name in (node.children or {}))
+                )
             )
             caps.remove_child = not denied and _parent_allows_removal(parent_node, node, token)
         # An entry of a dynamic object collection is addressed by its own path,

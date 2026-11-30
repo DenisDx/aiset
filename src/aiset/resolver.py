@@ -16,7 +16,7 @@ from typing import Any, Iterable, Mapping
 
 from .descriptor import Node, array_item_node
 from .jsonsrc import TemplateRef
-from .validator import MAX_EXACT_INT, MIN_EXACT_INT, ValueIssue
+from .validator import MAX_EXACT_INT, MIN_EXACT_INT, ValueIssue, type_matches
 
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -61,18 +61,65 @@ class Resolver:
     def resolve_text(self, text: str, path: str, issues: list[ValueIssue],
                      provenance: dict[str, Any] | None) -> str:
         """Substitute placeholders inside a string; the result is data, not source."""
+        contributors: list[dict[str, str]] = []
+        resolved = self._resolve_text(text, path, issues, contributors)
+        self._record_contributors(path, contributors, provenance)
+        return resolved
 
-        def replace(match: re.Match[str]) -> str:
-            name, default = match.group(1), match.group(3)
+    def _resolve_text(
+        self,
+        text: str,
+        path: str,
+        issues: list[ValueIssue],
+        contributors: list[dict[str, str]],
+    ) -> str:
+        out: list[str] = []
+        cursor = 0
+        while cursor < len(text):
+            start = text.find("${", cursor)
+            if start < 0:
+                out.append(text[cursor:])
+                break
+            out.append(text[cursor:start])
+            reference = _template_reference(text, start)
+            if reference is None:
+                end = _reference_end(text, start)
+                out.append(text[start:end])
+                cursor = end
+                continue
+            end, name, default = reference
             value, origin = self.lookup(name, default)
-            if provenance is not None:
-                entry: dict[str, Any] = {"kind": "environment", "variable": name}
-                if origin != "env":
-                    entry["source"] = origin
-                provenance[path] = entry
-            return value
+            if origin == "inline_default":
+                contributors.append({"name": name, "source": origin})
+                value = self._resolve_text(default or "", path, issues, contributors)
+            else:
+                contributors.append({"name": name, "source": origin})
+            out.append(value)
+            cursor = end
+        return "".join(out)
 
-        return PLACEHOLDER_RE.sub(replace, text)
+    @staticmethod
+    def _record_contributors(
+        path: str,
+        contributors: list[dict[str, str]],
+        provenance: dict[str, Any] | None,
+    ) -> None:
+        if provenance is None or not contributors:
+            return
+        if len(contributors) == 1:
+            item = contributors[0]
+            entry: dict[str, Any] = {"kind": "environment", "variable": item["name"]}
+            if item["source"] != "env":
+                entry["source"] = item["source"]
+            provenance[path] = entry
+            return
+        order = {"override": 0, "env": 1, "dotenv": 2, "inline_default": 3, "empty": 4}
+        source = min((item["source"] for item in contributors), key=order.get)
+        provenance[path] = {
+            "kind": "environment",
+            "variables": list(contributors),
+            "source": source,
+        }
 
 
 def resolve_value(
@@ -88,7 +135,7 @@ def resolve_value(
     if isinstance(value, TemplateRef):
         return _resolve_template(value, node, resolver, path, issues, provenance)
     if isinstance(value, str):
-        if not PLACEHOLDER_RE.search(value):
+        if "${" not in value:
             _record_file(value, path, provenance)
             return value
         if node is None or not node.env_allowed:
@@ -102,7 +149,7 @@ def resolve_value(
         return {
             key: resolve_value(
                 item,
-                _object_child_node(node, key, item),
+                _object_child_node(node, key, item, resolver),
                 resolver,
                 f"{path}/{_escape(key)}",
                 issues,
@@ -125,7 +172,9 @@ def _record_file(value: Any, path: str, provenance: dict[str, Any] | None) -> No
         provenance.setdefault(path, {"kind": "file"})
 
 
-def _object_child_node(node: Node, key: str, value: Any) -> Node | None:
+def _object_child_node(
+    node: Node, key: str, value: Any, resolver: Resolver | None = None
+) -> Node | None:
     """Node that governs one member of an object.
 
     A `union` node carries its shapes in `children_options`, so an object member
@@ -150,13 +199,34 @@ def _object_child_node(node: Node, key: str, value: Any) -> Node | None:
         ]
         if not candidates:
             return None
-        shaped = [candidate for candidate in candidates if _accepts(candidate, _shape_of(value))]
-        return (shaped or candidates)[0]
+        for candidate in candidates:
+            if _accepts_resolved(candidate, value, resolver):
+                return candidate
+        return candidates[0]
     if node.additional_children is None:
         return None
     if node.key_enum and key not in node.key_enum:
         return None
+    if node.key_pattern and re.fullmatch(node.key_pattern, key) is None:
+        return None
     return node.additional_children
+
+
+def _accepts_resolved(node: Node, value: Any, resolver: Resolver | None) -> bool:
+    """Try one union conversion in declaration order without publishing diagnostics."""
+    if resolver is None:
+        return _accepts(node, _shape_of(value))
+    if isinstance(value, TemplateRef):
+        issues: list[ValueIssue] = []
+        resolved = _resolve_template(value, node, resolver, "", issues, None)
+        return not issues and type_matches(node.type, resolved)
+    if isinstance(value, str) and "${" in value:
+        issues = []
+        resolved = resolver.resolve_text(value, "", issues, None)
+        if node.env_allowed and node.env_convert:
+            resolved = _convert(resolved, node, "", issues, convert=node.env_convert)
+        return not issues and type_matches(node.type, resolved)
+    return _accepts(node, _shape_of(value))
 
 
 def _shape_of(value: Any) -> str:
@@ -205,12 +275,14 @@ def _resolve_template(
                        "Unquoted placeholder requires env.allowed on the descriptor node")
         )
         return None
+    contributors: list[dict[str, str]] = []
     value, origin = resolver.lookup(ref.name, ref.default)
-    if provenance is not None:
-        entry: dict[str, Any] = {"kind": "environment", "variable": ref.name}
-        if origin != "env":
-            entry["source"] = origin
-        provenance[path] = entry
+    if origin == "inline_default":
+        value = resolver._resolve_text(
+            ref.default or "", path, issues, contributors
+        )
+    contributors.insert(0, {"name": ref.name, "source": origin})
+    Resolver._record_contributors(path, contributors, provenance)
     convert = node.env_convert or "string"
     return _convert(value, node, path, issues, convert=convert)
 
@@ -314,6 +386,18 @@ def _with_defaults(
                 provenance[path or "/"] = {"kind": "default"}
             return node.default
         return _MISSING
+    if node.type == "union":
+        shape = _shape_of(stored)
+        option = next(
+            (
+                candidate
+                for candidate in node.option_nodes or ()
+                if _accepts(candidate, shape)
+            ),
+            None,
+        )
+        if option is not None:
+            return _with_defaults(stored, option, path, issues, provenance)
     if isinstance(stored, dict) and node.type == "object":
         result: dict[str, Any] = {}
         names = set(node.children or {})
@@ -330,6 +414,8 @@ def _with_defaults(
             if key in names:
                 continue
             child = node.additional_children if node.additional_children is not None else None
+            if child is not None and not _key_allowed(node, key):
+                child = None
             result[key] = _with_defaults(item, child, f"{path}/{_escape(key)}", issues, provenance)
         return result
     if isinstance(stored, list) and node.type == "array":
@@ -338,6 +424,70 @@ def _with_defaults(
             for index, item in enumerate(stored)
         ]
     return stored
+
+
+def _key_allowed(node: Node, key: str) -> bool:
+    if node.key_enum and key not in node.key_enum:
+        return False
+    return not node.key_pattern or re.fullmatch(node.key_pattern, key) is not None
+
+
+def _template_reference(text: str, start: int) -> tuple[int, str, str | None] | None:
+    """Parse one balanced `${NAME}` or `${NAME:-default}` reference."""
+    depth = 1
+    index = start + 2
+    separator = -1
+    while index < len(text):
+        if text.startswith("${", index):
+            depth += 1
+            index += 2
+            continue
+        char = text[index]
+        if depth == 1 and separator < 0 and text.startswith(":-", index):
+            separator = index
+            index += 2
+            continue
+        if char == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        index += 1
+    if depth != 0:
+        return None
+    raw_name = text[start + 2 : separator if separator >= 0 else index]
+    if not _NAME_RE.fullmatch(raw_name):
+        return None
+    default = text[separator + 2 : index] if separator >= 0 else None
+    if default and "${" in default:
+        cursor = 0
+        while cursor < len(default):
+            nested = default.find("${", cursor)
+            if nested < 0:
+                break
+            parsed = _template_reference(default, nested)
+            if parsed is None:
+                return None
+            cursor = parsed[0]
+    return index + 1, raw_name, default
+
+
+def _reference_end(text: str, start: int) -> int:
+    """End of a malformed reference without consuming a following reference."""
+    depth = 1
+    index = start + 2
+    while index < len(text):
+        if text.startswith("${", index):
+            depth += 1
+            index += 2
+            continue
+        if text[index] == "}":
+            depth -= 1
+            index += 1
+            if depth == 0:
+                return index
+            continue
+        index += 1
+    return len(text)
 
 
 class _Missing:

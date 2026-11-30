@@ -63,6 +63,32 @@ def test_health(client):
     assert status == 200 and payload["ok"]
 
 
+def test_create_route_returns_conflict_without_replacing_existing_bytes(tmp_path):
+    from aiset.service import Service
+
+    path = tmp_path / "new.json5"
+    service = Service()
+    registration = service.register(
+        "new",
+        path,
+        '{descriptor_version:"1.0",root:{type:"object",children:{a:{type:"int"}}}}',
+    )
+    client = Client(create_app(service))
+    request = {
+        "document": "new",
+        "source": "{a:1}",
+        "expected_descriptor_revision": registration.descriptor.revision,
+    }
+
+    status, payload = client.post("/api/settings/document/create", request)
+    assert status == 201 and payload["stored"] is True
+    status, payload = client.post(
+        "/api/settings/document/create", {**request, "source": "{a:2}"}
+    )
+    assert status == 409 and payload["error"]["code"] == "REVISION_CONFLICT"
+    assert path.read_text(encoding="utf-8") == "{a:1}"
+
+
 def test_assets_are_served_under_the_mount_prefix(client):
     """A host that mounts only the API still gets the editor assets."""
     status, headers, body = client.raw("GET", "/api/settings/assets/aiset.css")

@@ -43,7 +43,8 @@ transports only translate.
   string; the full localized map travels with the node for locale-aware readers.
 - **`validator`** — validates stored values against a compiled `Node`, including
   unions, regex limits, and secret markers. It returns structured `ValueIssue`s,
-  never raises for ordinary invalid values.
+  never raises for ordinary invalid values. Structural array uniqueness uses an
+  indexed key and does not grow quadratically.
 - **`resolver`** — resolves `${VAR}` / `${VAR:-default}` templates and produces
   the effective configuration from stored values, defaults, and environment
   data. Provenance stays separate from the stored document.
@@ -51,9 +52,13 @@ transports only translate.
   labels, capabilities, union alternatives, comment-derived descriptions, and
   secret redaction. It is read-only. An optional `locale` resolves localized
   `description`/`title` for display while the full map stays in the snapshot.
+  A host translator and the same secret projection used by single and whole
+  reads can participate without exposing denied descendants.
 - **`merge`**, **`config_obj`** — pure merge of configuration objects and the
   host-facing `Config` object with its mount grammar. `config_obj` keeps origin
-  metadata for values assembled from several files.
+  metadata for values assembled from several files. Merge supports explicit
+  array modes; the secret-preserving import pass is a separate descriptor-aware
+  transform. A Config keeps its editable base distinct from its mounted view.
 - **`store`** — durable file access: revision hashing, locking, backups, last
   known good (LKG) handling, external-edit detection, and byte-exact writes. It
   never interprets configuration content.
@@ -94,7 +99,8 @@ Principal representations:
   `Node` root, a revision, and project metadata. Each `Node` carries type,
   constraints, children, UI metadata, secrets, hooks, and inherited flags.
 - **Revision.** Content hash (`sha256:...`) of the stored bytes. Responses carry
-  the document revision and the descriptor revision; writes require both.
+  the document revision and the descriptor revision. A composed descriptor also
+  hashes ordered typedef/fragment contents and mount locations.
 - **Envelopes and issues.** Results and errors have stable codes and structured
   `ValueIssue`/`Issue` records. `tree` snapshots are the browser contract.
 
@@ -106,8 +112,9 @@ Principal flows:
    choose file paths.
 2. **Read.** The store reads bytes; `Document` parses them into the CST; the
    stored value is validated against the descriptor and, for the effective view,
-   passed through resolution. `get`, `tree`, and `env_status` return authorized
-   results; secret subtrees are refused unless the principal may read secrets.
+   passed through resolution. `get`, `tree`, whole `load` and subscriptions use
+   one principal-aware projection: denied rows and value-bearing metadata are
+   absent while permitted siblings remain usable.
 3. **Single edit.** A candidate value text is parsed and applied to the current
    CST with a pointer-based mutation. The resulting source is re-parsed,
    validated, and resolved as required. Under the store lock the service checks
@@ -117,6 +124,8 @@ Principal flows:
 4. **Structural edit.** A batch of operations is applied in order to a candidate
    CST, validated as one document, and written once. A failure leaves the file
    unchanged; the host can still recover through the LKG path.
+   Authorization walks the actual before/after diff, including created and
+   removed descendants, rather than recomputing policy per operation shape.
 5. **Effective configuration.** Stored values plus environment data and
    defaults produce the effective view. Resolution reports provenance separately
    and never writes resolved secrets.
@@ -127,4 +136,6 @@ Principal flows:
 7. **Failure handling.** Parse and validation problems are returned as issues;
    revision conflicts and permission failures are stable-coded errors. A failed
    external edit leaves the LKG selectable. The doctor can diagnose and repair
-   the mechanically fixable part, writing only a fully valid result.
+   the mechanically fixable part, writing only a fully valid result. Recovery
+   and rollback validate and confirm replacement bytes before publishing
+   success; rejected bytes are preserved without rotating the LKG chain.

@@ -46,8 +46,8 @@ from .errors import (
     UnsupportedCapability,
     ValidationError,
 )
-from .jsonsrc import Document, escape, parse_fragment
-from .pointer import parse_pointer
+from .jsonsrc import Document, escape
+from .pointer import format_pointer, parse_pointer
 from .resolver import MISSING, Resolver, build_effective, effective_at, is_missing
 from .store import CommitReport, Settings, Store, decode, encode, revision_of_bytes
 from .validator import ValueIssue, check_limits, validate_document
@@ -144,6 +144,7 @@ class Subscription:
     callback: Callable[[ChangeEvent], Any]
     service: "Service"
     active: bool = True
+    principal: Principal | None = None
 
     def unsubscribe(self) -> None:
         self.active = False
@@ -423,14 +424,17 @@ class Service:
             self._require(principal, "settings_read_effective")
         if not paths:
             raise BadRequest("A subscription requires at least one JSON Pointer")
-        subscription = Subscription(document_id, list(paths), callback, self)
+        subscription = Subscription(
+            document_id, list(paths), callback, self, principal=principal
+        )
         self._subscriptions.append(subscription)
         return subscription
 
     # -- operations ------------------------------------------------------
     def load(self, document_id: str, *, principal: Principal) -> LoadResult:
         self._require(principal, "settings_read_effective")
-        return self._load_state(document_id, force_lkg=False)
+        result = self._load_state(document_id, force_lkg=False)
+        return self._authorized_load_result(result, principal)
 
     def doctor(
         self,
@@ -461,6 +465,7 @@ class Service:
     def load_lkg(self, document_id: str, *, principal: Principal) -> LoadResult:
         self._require(principal, "settings_load_lkg")
         result = self._load_state(document_id, force_lkg=True)
+        result = self._authorized_load_result(result, principal)
         self._audit("load_lkg", {"document": document_id, "revision": result.revision})
         return result
 
@@ -475,6 +480,8 @@ class Service:
         *,
         view: str = "source",
         principal: Principal,
+        locale: str | None = None,
+        translator: Callable[[str, str], str | None] | None = None,
     ) -> GetResult:
         if view not in ("source", "effective"):
             raise BadRequest("view must be 'source' or 'effective'")
@@ -491,14 +498,14 @@ class Service:
             "descriptor_revision": state.registration.descriptor.revision,
             "etag": self._etag(state),
             "invalid_on_disk": state.invalid_on_disk,
-            "field": node.describe(),
+            "field": node.describe(locale=locale, translator=translator),
             "origin": {"kind": "file", "document": document_id},
         }
+        self._require_secret_subtree(node, principal, path)
         if view == "source":
             cst_node = state.document.find(path)
             if cst_node is None:
                 return GetResult(exists=False, **common)
-            self._require_secret_subtree(node, principal, path)
             format_ = state.document.format_of(cst_node)
             if not node.env_allowed:
                 format_ = "json5"
@@ -530,7 +537,6 @@ class Service:
             raise ValidationError(
                 "Effective configuration is invalid", issues=[issue.to_dict() for issue in errors]
             )
-        self._require_secret_subtree(node, principal, path)
         return GetResult(
             exists=True,
             effective=copy.deepcopy(effective),
@@ -646,6 +652,80 @@ class Service:
             commit_report=report.to_dict(),
         )
 
+    def create(
+        self,
+        document_id: str,
+        source: str,
+        *,
+        expected_descriptor_revision: str | None,
+        principal: Principal,
+    ) -> SetResult:
+        """Create an absent registered document, atomically and without replacement."""
+        self._require(principal, "settings_write")
+        registration = self._registration(document_id)
+        if not expected_descriptor_revision:
+            raise RevisionRequired("expected_descriptor_revision is required")
+        if expected_descriptor_revision != registration.descriptor.revision:
+            raise RevisionConflict(
+                "Stale descriptor revision; reload the descriptor before creating",
+                detail=(
+                    f"current={registration.descriptor.revision} "
+                    f"client={expected_descriptor_revision}"
+                ),
+            )
+        data = source.encode("utf-8")
+        self._validate_recovery_bytes(registration, data)
+        new_state, issues = self._analyze(
+            registration, revision_of_bytes(data), source, "file"
+        )
+        if new_state is None:
+            raise ValidationError(
+                "Configuration to create is invalid",
+                issues=[issue.to_dict() for issue in issues],
+            )
+        changed_paths = new_state.document.paths()
+        previous = DocumentState(
+            registration=registration,
+            revision="",
+            text="",
+            document=Document("{}"),
+            stored={},
+            effective={},
+            provenance={},
+            loaded_from="absent",
+        )
+        self._probe(previous, source, changed_paths)
+        report = registration.store.create_if_absent(
+            data,
+            validator=lambda payload: self._validate_recovery_bytes(
+                registration, payload
+            ),
+        )
+        self.states[document_id] = new_state
+        registration.store.last_validated = data
+        application_state = self._apply_change(
+            previous, new_state, changed_paths
+        )
+        self._notify(previous, new_state, changed_paths, application_state)
+        self._audit(
+            "create",
+            {
+                "document": document_id,
+                "revision": new_state.revision,
+                "application": application_state,
+            },
+        )
+        return SetResult(
+            document=document_id,
+            stored=True,
+            revision=new_state.revision,
+            descriptor_revision=registration.descriptor.revision,
+            application_state=application_state,
+            active_revision=new_state.active_revision,
+            changed_paths=changed_paths,
+            commit_report=report.to_dict(),
+        )
+
     def descriptor(
         self, document_id: str, *, view: str = "authorized", principal: Principal
     ) -> DescriptorResult:
@@ -656,7 +736,13 @@ class Service:
         descriptor = self._registration(document_id).descriptor
         return DescriptorResult(
             document=document_id,
-            descriptor=descriptor.raw if view == "raw" else descriptor.to_authorized_dict(),
+            descriptor=(
+                descriptor.raw
+                if view == "raw"
+                else descriptor.to_authorized_dict(
+                    can_read_secret=principal.has("settings_read_secret")
+                )
+            ),
             revision=descriptor.revision,
         )
 
@@ -679,7 +765,13 @@ class Service:
         """Host-initiated rollback: shift the backup chain down one level."""
         self._require(principal, "settings_write")
         state = self._state(document_id)
-        data = state.registration.store.restore_backup(1)
+        data = state.registration.store.restore_backup(
+            1,
+            expected_revision=state.revision,
+            validator=lambda payload: self._validate_recovery_bytes(
+                state.registration, payload
+            ),
+        )
         new_state = self._adopt(state, data)
         self._audit("rollback", {"document": document_id, "reason": reason})
         return SetResult(
@@ -704,6 +796,7 @@ class Service:
         view: str = "source",
         principal: Principal,
         locale: str | None = None,
+        translator: Callable[[str, str], str | None] | None = None,
     ) -> dict[str, Any]:
         """One consistent, authorized snapshot for a generated editor."""
         from .tree import build_tree
@@ -723,6 +816,7 @@ class Service:
             can_read_secret=principal.has("settings_read_secret"),
             limits=self.settings.limits,
             locale=locale,
+            translator=translator,
         )
 
     def env_status(self, document_id: str, names: Sequence[str], *, principal: Principal) -> dict[str, bool]:
@@ -814,36 +908,40 @@ class Service:
             op = str(operation.get("op") or "")
             target = str(operation.get("path") or "")
             try:
+                before = Document(text, origin=registration.store.path.name)
                 if op == "set":
                     value = operation.get("value_text")
-                    self._check_operation(state, text, target, "set", value, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_set(target, value)
+                    self._check_operation(state, before, target, "set", value, principal)
+                    candidate_text = before.apply_set(target, value)
                 elif op == "add":
                     value = operation.get("value_text")
-                    self._check_operation(state, text, target, "add", value, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_add(target, value)
+                    self._check_operation(state, before, target, "add", value, principal)
+                    candidate_text = before.apply_add(target, value)
                 elif op == "remove":
-                    self._check_operation(state, text, target, "remove", None, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_remove(target)
+                    self._check_operation(state, before, target, "remove", None, principal)
+                    candidate_text = before.apply_remove(target)
                 elif op == "drop":
                     # The doctor's operation: remove a key the descriptor does not
                     # declare. `remove` cannot do this because it resolves the node
                     # first and answers NotFound for exactly the keys we want gone.
-                    self._check_operation(state, text, target, "drop", None, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_remove(target)
+                    self._check_operation(state, before, target, "drop", None, principal)
+                    candidate_text = before.apply_remove(target)
                 elif op == "move":
                     source = str(operation.get("from") or "")
-                    self._check_operation(state, text, source, "move", None, principal)
-                    self._check_operation(state, text, target, "move_index", None, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_move(source, target)
+                    self._check_operation(state, before, source, "move", None, principal)
+                    self._check_operation(state, before, target, "move_index", None, principal)
+                    candidate_text = before.apply_move(source, target)
                 elif op == "rename":
                     new_key = operation.get("to")
-                    self._check_operation(state, text, target, "rename", new_key, principal)
-                    text = Document(text, origin=registration.store.path.name).apply_rename(
+                    self._check_operation(state, before, target, "rename", new_key, principal)
+                    candidate_text = before.apply_rename(
                         target, "" if new_key is None else str(new_key)
                     )
                 else:
                     raise BadRequest(f"Unknown operation {op!r}")
+                after = Document(candidate_text, origin=registration.store.path.name)
+                self._authorize_candidate(state, before, after, principal)
+                text = candidate_text
             except (Forbidden, SecretAccessDenied, Unauthorized):
                 raise
             except AisetError as exc:
@@ -869,25 +967,40 @@ class Service:
     def _check_operation(
         self,
         state: DocumentState,
-        text: str,
+        document: Document,
         pointer: str,
         op: str,
         value_text: Any,
         principal: Principal,
     ) -> None:
         """Authorize one operation path against the descriptor and permissions."""
-        document = Document(text, origin=state.registration.store.path.name)
-        if op == "add" and pointer.endswith("/-"):
-            pointer = pointer[:-2]
+        tokens = parse_pointer(pointer, allow_append=op == "add")
+        append = bool(tokens and tokens[-1] == "-")
+        if append:
+            if op != "add":
+                raise BadRequest("The append token is only valid for an add operation")
+            pointer = format_pointer(tokens[:-1])
+            tokens = tokens[:-1]
         elif pointer.endswith("/-"):
             raise BadRequest("The append token is only valid for an add operation")
-        parent_pointer, token = "", pointer
-        if pointer:
-            parent_pointer, _, token = pointer.rpartition("/")
-            parent_pointer = parent_pointer or ""
+        if append:
+            parent_pointer = pointer
+            token = "-"
+        elif tokens:
+            parent_pointer = format_pointer(tokens[:-1])
+            token = tokens[-1]
+        else:
+            parent_pointer, token = "", ""
         parent_node = self._node_for(state.registration, parent_pointer, required=False) if parent_pointer else state.registration.descriptor.root
         if parent_node is None:
             raise NotFound(f"Path {pointer!r} is not declared by the descriptor")
+        if parent_node.type == "union":
+            cst = document.find(parent_pointer)
+            shape = cst.structural_kind() if cst is not None else ""
+            parent_node = next(
+                (option for option in parent_node.option_nodes or () if option.type == shape),
+                parent_node,
+            )
         if op == "add":
             if parent_node.type == "array":
                 return
@@ -898,7 +1011,7 @@ class Service:
                 raise BadRequest(f"Key {token!r} is not permitted at {parent_pointer!r}")
             if parent_node.key_enum and token not in parent_node.key_enum:
                 raise BadRequest(f"Key {token!r} is not in key_enum")
-            if parent_node.key_pattern and not re.match(parent_node.key_pattern, token):
+            if parent_node.key_pattern and not re.fullmatch(parent_node.key_pattern, token):
                 raise BadRequest(f"Key {token!r} does not match key_pattern")
             return
         if op == "rename":
@@ -925,7 +1038,7 @@ class Service:
                     raise BadRequest(f"Key {new_key!r} is not permitted at {parent_pointer!r}")
                 if parent_node.key_enum and new_key not in parent_node.key_enum:
                     raise BadRequest(f"Key {new_key!r} is not in key_enum")
-                if parent_node.key_pattern and not re.match(parent_node.key_pattern, new_key):
+                if parent_node.key_pattern and not re.fullmatch(parent_node.key_pattern, new_key):
                     raise BadRequest(f"Key {new_key!r} does not match key_pattern")
             return
         if op == "drop":
@@ -1015,12 +1128,6 @@ class Service:
             return state.text, [ValueIssue(path, "comment_preservation", str(exc))]
         except PathError as exc:
             return state.text, [ValueIssue(path, "path", str(exc))]
-        try:
-            fragment = parse_fragment(value_text)
-            submitted = fragment.stored_value(fragment.root)
-        except AisetError as exc:
-            return state.text, [ValueIssue(path, "value_text", str(exc))]
-
         node = self._node_for(registration, path, required=False)
         if node is None:
             return state.text, [
@@ -1030,13 +1137,12 @@ class Service:
             candidate = Document(candidate_text, origin=registration.store.path.name)
         except AisetError as exc:
             return state.text, [ValueIssue(path, "parse", str(exc))]
-        self._check_editable(state, path, node, submitted, principal, candidate)
+        self._authorize_candidate(state, state.document, candidate, principal)
         stored = candidate.stored_value(candidate.root)
         limit_issues = check_limits(stored, self.settings.limits)
         if limit_issues:
             return candidate_text, limit_issues
         issues.extend(self._validate_stored(registration, stored, candidate))
-        self._check_hook_capability(state, path, candidate)
         return candidate_text, issues
 
     def _validate_stored(
@@ -1102,10 +1208,23 @@ class Service:
         registration = self._registration(document_id)
         store = registration.store
         store.check_symlink()
-        data, revision, text = store.read()
         if force_lkg:
             return self._load_lkg_state(registration)
-        state, issues = self._analyze(registration, revision, text, "file")
+        data = store.read_bytes()
+        if len(data) > self.settings.limits.max_file_size:
+            from .errors import PayloadTooLarge
+
+            raise PayloadTooLarge(
+                f"Document exceeds {self.settings.limits.max_file_size} bytes"
+            )
+        revision = revision_of_bytes(data)
+        try:
+            text = decode(data)
+            state, issues = self._analyze(registration, revision, text, "file")
+        except UnicodeDecodeError:
+            text = ""
+            state = None
+            issues = [ValueIssue("", "encoding", "Document is not valid UTF-8")]
         if state is not None:
             previous = self.states.get(document_id)
             store.last_validated = data
@@ -1117,8 +1236,10 @@ class Service:
         reason = _issue_summary(issues)
         lkg = self._newest_valid_backup(registration)
         if lkg is not None:
-            backup_data, backup_revision = lkg
-            state = self._build_state(registration, backup_data, backup_revision, decode(backup_data), "lkg")
+            backup_data, backup_revision, backup_text = lkg
+            state = self._build_state(
+                registration, backup_data, backup_revision, backup_text, "lkg"
+            )
             if state is not None:
                 self.states[document_id] = state
                 result = self._result(state)
@@ -1142,8 +1263,10 @@ class Service:
         lkg = self._newest_valid_backup(registration)
         if lkg is None:
             raise NoValidBackup("No valid backup is available for this document")
-        backup_data, backup_revision = lkg
-        state = self._analyze(registration, backup_revision, decode(backup_data), "lkg")[0]
+        backup_data, backup_revision, backup_text = lkg
+        state = self._analyze(
+            registration, backup_revision, backup_text, "lkg"
+        )[0]
         if state is None:
             raise NoValidBackup("No valid backup is available for this document")
         self.states[registration.document_id] = state
@@ -1151,14 +1274,24 @@ class Service:
         result.reason = "explicit_lkg_request"
         return result
 
-    def _newest_valid_backup(self, registration: DocumentRegistration) -> tuple[bytes, str] | None:
+    def _newest_valid_backup(
+        self, registration: DocumentRegistration
+    ) -> tuple[bytes, str, str] | None:
         for path in registration.store.backup_chain():
-            data = path.read_bytes()
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
             if len(data) > self.settings.limits.max_file_size:
                 continue
-            state = self._build_state(registration, data, revision_of_bytes(data), decode(data), "file")
+            try:
+                text = decode(data)
+            except UnicodeDecodeError:
+                continue
+            revision = revision_of_bytes(data)
+            state = self._build_state(registration, data, revision, text, "file")
             if state is not None:
-                return data, revision_of_bytes(data)
+                return data, revision, text
         return None
 
     def _build_state(
@@ -1237,32 +1370,73 @@ class Service:
             issues=issues,
         )
         if restore:
-            self._preserve_rejected(state)
+            recovered = self._preserve_rejected(state)
+            if recovered is not None:
+                return recovered
         return state
 
-    def _preserve_rejected(self, state: DocumentState) -> None:
+    def _preserve_rejected(self, state: DocumentState) -> DocumentState | None:
         """Run-time restore: keep the rejected bytes, then write back the last good one."""
         store = state.registration.store
+        replacement = store.last_validated
+        if replacement is None:
+            return None
         try:
-            data = store.read_bytes()
-        except StorageError:  # pragma: no cover - unreadable file
-            return
-        conflicted = store.save_conflicted(data)
+            _, conflicted = store.recover(
+                state.revision,
+                replacement,
+                validator=lambda payload: self._validate_recovery_bytes(
+                    state.registration, payload
+                ),
+                audit=self._audit,
+            )
+        except (StorageError, AisetError) as exc:  # pragma: no cover - defensive
+            state.invalid_reason = f"{state.invalid_reason}; restore failed: {exc}"
+            return None
+        recovered, _ = self._analyze(
+            state.registration,
+            revision_of_bytes(replacement),
+            decode(replacement),
+            "file",
+        )
+        if recovered is None:
+            raise StorageError("Validated recovery data could not be adopted")
+        recovered.invalid_on_disk = True
+        recovered.issues = list(state.issues)
+        recovered.invalid_reason = state.invalid_reason
         self._audit(
             "external_edit_restored",
-            {"document": store.document_id, "conflicted": conflicted.name, "reason": state.invalid_reason},
+            {
+                "document": store.document_id,
+                "conflicted": conflicted.name,
+                "reason": state.invalid_reason,
+                "revision": recovered.revision,
+            },
         )
         LOGGER.warning(
-            "external_edit_restored document=%s conflicted=%s", store.document_id, conflicted.name
+            "external_edit_restored document=%s conflicted=%s revision=%s",
+            store.document_id,
+            conflicted.name,
+            recovered.revision,
         )
-        if store.last_validated:
-            try:
-                store.write_unchecked(store.last_validated)
-                state.text = decode(store.last_validated)
-                state.document = Document(state.text)
-                state.stored = state.document.stored_value(state.document.root)
-            except (StorageError, AisetError) as exc:  # pragma: no cover - defensive
-                state.invalid_reason = f"{state.invalid_reason}; restore failed: {exc}"
+        return recovered
+
+    def _validate_recovery_bytes(
+        self, registration: DocumentRegistration, data: bytes
+    ) -> None:
+        """Validate replacement bytes under the recovery or rollback lock."""
+        try:
+            text = decode(data)
+        except UnicodeDecodeError as exc:
+            raise StorageError("Recovery data is not valid UTF-8") from exc
+        state, issues = self._analyze(
+            registration, revision_of_bytes(data), text, "file"
+        )
+        if state is None:
+            raise ValidationError(
+                "Recovery data is invalid",
+                issues=[issue.to_dict() for issue in issues],
+            )
 
     def _adopt(self, state: DocumentState, data: bytes) -> DocumentState:
         """Publish a newly stored revision as the current state."""
@@ -1361,47 +1535,112 @@ class Service:
                 f"Path {path!r} contains an inaccessible secret; a redacted fragment is not returned"
             )
 
-    def _check_editable(
+    def _read_path_allowed(
+        self, registration: DocumentRegistration, path: str, principal: Principal
+    ) -> bool:
+        """Whether one subscription path may be revealed to a principal."""
+        node = self._node_for(registration, path, required=False)
+        if node is None or principal.has("settings_read_secret"):
+            return True
+        return not self._subtree_has_secret(node)
+
+    def _authorized_load_result(
+        self, result: LoadResult, principal: Principal
+    ) -> LoadResult:
+        """Project secret rows out of a whole-document effective snapshot."""
+        if principal.has("settings_read_secret"):
+            return result
+        registration = self._registration(result.document)
+        projected = self._authorized_value(
+            result.effective, registration, "", principal
+        )
+        result.effective = None if projected is MISSING else projected
+        result.provenance = {
+            path: copy.deepcopy(item)
+            for path, item in result.provenance.items()
+            if self._read_path_allowed(registration, path, principal)
+        }
+        return result
+
+    def _authorized_value(
+        self,
+        value: Any,
+        registration: DocumentRegistration,
+        path: str,
+        principal: Principal,
+    ) -> Any:
+        node = self._node_for(registration, path, required=False)
+        if node is not None and node.secret:
+            return MISSING
+        if isinstance(value, dict):
+            projected: dict[str, Any] = {}
+            removed = False
+            for key, item in value.items():
+                child_path = f"{path}/{escape(key)}"
+                child = self._authorized_value(
+                    item, registration, child_path, principal
+                )
+                if child is not MISSING:
+                    projected[key] = child
+                else:
+                    removed = True
+            if removed and not projected:
+                return MISSING
+            return projected
+        if isinstance(value, list):
+            items: list[Any] = []
+            removed = False
+            for index, item in enumerate(value):
+                child = self._authorized_value(
+                    item, registration, f"{path}/{index}", principal
+                )
+                if child is not MISSING:
+                    items.append(child)
+                else:
+                    removed = True
+            if removed and not items:
+                return MISSING
+            return items
+        return copy.deepcopy(value)
+
+    def _authorize_candidate(
         self,
         state: DocumentState,
-        path: str,
-        node: Node,
-        submitted: Any,
+        before: Document,
+        after: Document,
         principal: Principal,
-        candidate: Document,
     ) -> None:
-        """Parent edits cannot bypass descendant read-only/secret protections.
-
-        A read-only descendant blocks the edit only when its source actually
-        changes; leaving it untouched is not a modification (SPEC.md 11).
-        """
-        creating = state.document.find(path) is None
-        if node.read_only and not creating:
-            raise Forbidden(f"Path {path!r} is read-only")
-        if node.secret and not principal.has("settings_edit_secret"):
-            raise SecretAccessDenied(f"Path {path!r} is a secret subtree")
-        if not isinstance(submitted, (dict, list)):
-            return
-        for child_path in _submitted_paths(path, submitted):
-            if child_path == path or self._creates(state, child_path):
+        """Authorize the actual before/after candidate, including removed nodes."""
+        paths = _candidate_changed_paths(before, after)
+        for path in paths:
+            old = before.find(path)
+            new = after.find(path)
+            node = self._node_for(state.registration, path, required=False)
+            if node is None:
                 continue
-            child = self._node_for(state.registration, child_path, required=False)
-            if child is None:
-                continue
-            if child.secret and not principal.has("settings_edit_secret"):
-                raise SecretAccessDenied(f"Path {child_path!r} is a secret subtree")
-            if child.read_only and not self._source_unchanged(state, candidate, child_path):
-                raise Forbidden(f"Path {child_path!r} is read-only")
-
-    def _source_unchanged(self, state: DocumentState, candidate: Document, pointer: str) -> bool:
-        before = state.document.find(pointer)
-        after = candidate.find(pointer)
-        if before is None or after is None:
-            return False
-        return state.document.source_of(before) == candidate.source_of(after)
-
-    def _creates(self, state: DocumentState, path: str) -> bool:
-        return state.document.find(path) is None
+            if node.secret and not principal.has("settings_edit_secret"):
+                raise SecretAccessDenied(f"Path {path!r} is a secret subtree")
+            if node.read_only and old is not None:
+                raise Forbidden(f"Path {path!r} is read-only")
+            if node.const is not None and old is not None:
+                raise Forbidden(f"Path {path!r} has a fixed value")
+            parent_path = format_pointer(parse_pointer(path)[:-1])
+            if (
+                node.required
+                and new is None
+                and after.find(parent_path) is not None
+            ):
+                raise Forbidden(f"Path {path!r} is required and cannot be removed")
+            for prefix in _prefixes(path):
+                prefix_node = self._node_for(
+                    state.registration, prefix, required=False
+                )
+                if prefix_node is not None and prefix_node.hooks:
+                    raise UnsupportedCapability(
+                        "Descriptor lifecycle hooks are recognized but not executed "
+                        "by this build",
+                        detail=f"first binding at {prefix}",
+                    )
 
     def _batch_changed_paths(
         self, state: DocumentState, candidate_text: str, operations: Sequence[dict[str, Any]]
@@ -1524,9 +1763,21 @@ class Service:
         for subscription in list(self._subscriptions):
             if subscription.document_id != document_id or not subscription.active:
                 continue
-            if not subscription.matches(changed_paths):
+            delivered = subscription.matches(changed_paths)
+            if subscription.principal is not None:
+                delivered = [
+                    path
+                    for path in delivered
+                    if self._read_path_allowed(
+                        previous.registration, path, subscription.principal
+                    )
+                ]
+            if not delivered:
                 continue
-            self._safe_call(subscription.callback, event)
+            self._safe_call(
+                subscription.callback,
+                dataclasses.replace(event, changed_paths=list(delivered)),
+            )
         for callback in self._after_save:
             self._safe_call(
                 callback,
@@ -1644,6 +1895,20 @@ def _paths_safe(document: Document, pointer: str) -> list[str]:
         return []
 
 
+def _candidate_changed_paths(before: Document, after: Document) -> list[str]:
+    """Pointers whose existence or exact source bytes differ."""
+    paths = set(before.paths()) | set(after.paths())
+    changed: list[str] = []
+    for path in sorted(paths):
+        old = before.find(path)
+        new = after.find(path)
+        if old is None or new is None:
+            changed.append(path)
+        elif before.source_of(old) != after.source_of(new):
+            changed.append(path)
+    return changed
+
+
 def _issue_summary(issues: list[ValueIssue]) -> str:
     for issue in issues:
         if issue.severity == "error":
@@ -1718,15 +1983,3 @@ def _prefixes(pointer: str) -> list[str]:
 
     tokens = parse_pointer(pointer)
     return [format_pointer(tokens[:index]) for index in range(len(tokens) + 1)]
-
-
-def _submitted_paths(pointer: str, value: Any) -> list[str]:
-    paths = [pointer]
-    if isinstance(value, dict):
-        for key, item in value.items():
-            token = key.replace("~", "~0").replace("/", "~1")
-            paths.extend(_submitted_paths(f"{pointer}/{token}", item))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            paths.extend(_submitted_paths(f"{pointer}/{index}", item))
-    return paths

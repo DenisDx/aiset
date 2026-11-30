@@ -20,7 +20,7 @@ from aiset.errors import (
 from aiset.jsonsrc import Document
 from aiset.resolver import Resolver
 from aiset.service import ChangeEvent, Principal, Rejection, Service
-from aiset.store import Settings
+from aiset.store import CommitReport, Settings
 from aiset.validator import ValueIssue
 from tests.conftest import DEMO_DESCRIPTOR, DEMO_CONFIG, copy_config, read
 
@@ -120,6 +120,42 @@ def test_secret_requires_permission(service):
 def test_secret_parent_read_is_denied(service):
     with pytest.raises(SecretAccessDenied):
         service.get("demo", "/credentials", principal=LIMITED)
+
+
+def test_whole_load_projects_out_secret_subtrees(service):
+    loaded = service.load("demo", principal=LIMITED)
+    assert "credentials" not in loaded.effective
+    assert loaded.effective["enabled"] is True
+    assert not any(path.startswith("/credentials") for path in loaded.provenance)
+
+
+def test_absent_secret_default_is_not_returned(tmp_path):
+    path = copy_config(tmp_path, "{}")
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'token:{type:"string",secret:true,default:"hidden"}}}}'
+    )
+    service = Service()
+    service.register("secret", path, descriptor)
+    with pytest.raises(SecretAccessDenied):
+        service.get(
+            "secret", "/token", view="effective", principal=LIMITED
+        )
+
+
+def test_tree_keeps_permitted_siblings_and_redacts_secret_metadata(service):
+    tree = service.tree("demo", principal=LIMITED)
+    children = {child["path"]: child for child in tree["node"]["children"]}
+    assert children["/title"]["access_denied"] is False
+    assert children["/title"]["value_text"]
+    secret = next(
+        child for child in children["/credentials"]["children"]
+        if child["path"] == "/credentials/api_key"
+    )
+    assert secret["access_denied"] is True
+    assert secret["value_text"] is None
+    assert "description" not in secret["field"]
+    assert "env" not in secret["field"]
 
 
 def test_read_requires_permission(service):
@@ -437,6 +473,28 @@ def test_after_save_and_subscriptions_receive_the_event(service, principal, revi
     assert len(seen) == 1
 
 
+def test_subscription_filters_secret_paths_from_a_mixed_delivery(
+    service, principal, revisions
+):
+    source, descriptor = revisions
+    seen: list[ChangeEvent] = []
+    service.subscribe("demo", [""], seen.append, principal=LIMITED)
+
+    service.apply_operations(
+        "demo",
+        [
+            {"op": "set", "path": "/credentials/api_key", "value_text": '"changed"'},
+            {"op": "set", "path": "/title", "value_text": '"public"'},
+        ],
+        expected_revision=source,
+        expected_descriptor_revision=descriptor,
+        principal=principal,
+    )
+
+    assert seen
+    assert seen[0].changed_paths == ["/title"]
+
+
 # -- descriptor access -----------------------------------------------------
 
 
@@ -444,6 +502,14 @@ def test_descriptor_authorized_view_omits_metadata(service, principal):
     result = service.descriptor("demo", principal=principal)
     assert "x_demo" not in str(result.descriptor["root"])
     assert result.descriptor["root"]["type"] == "object"
+
+
+def test_descriptor_authorized_view_redacts_secret_value_metadata(service):
+    result = service.descriptor("demo", principal=LIMITED)
+    secret = result.descriptor["root"]["children"]["credentials"]["children"]["api_key"]
+    assert secret["secret"] is True
+    assert "description" not in secret
+    assert "env" not in secret
 
 
 def test_descriptor_raw_view_requires_permission(service):
@@ -531,6 +597,55 @@ def test_load_lkg_without_backups(tmp_path, resolver, principal):
         service.load_lkg("demo", principal=principal)
 
 
+def test_create_only_writes_a_valid_absent_registered_document(
+    tmp_path, resolver, principal
+):
+    path = tmp_path / "new.json5"
+    service = Service()
+    registration = service.register("new", path, DEMO_DESCRIPTOR, resolver=resolver)
+
+    created = service.create(
+        "new",
+        DEMO_CONFIG,
+        expected_descriptor_revision=registration.descriptor.revision,
+        principal=principal,
+    )
+    assert created.stored and path.exists()
+    assert created.commit_report["committed"] is True
+
+    with pytest.raises(RevisionConflict):
+        service.create(
+            "new",
+            DEMO_CONFIG.replace("enabled: true", "enabled: false"),
+            expected_descriptor_revision=registration.descriptor.revision,
+            principal=principal,
+        )
+    assert path.read_text(encoding="utf-8") == DEMO_CONFIG
+
+
+def test_create_does_not_write_an_invalid_candidate(tmp_path, resolver, principal):
+    path = tmp_path / "new.json5"
+    service = Service()
+    registration = service.register("new", path, DEMO_DESCRIPTOR, resolver=resolver)
+
+    with pytest.raises(ValidationError):
+        service.create(
+            "new",
+            "{ enabled: nope }",
+            expected_descriptor_revision=registration.descriptor.revision,
+            principal=principal,
+        )
+
+    assert not path.exists()
+
+
+def test_load_of_absent_registered_document_is_not_found(tmp_path, resolver, principal):
+    service = Service()
+    service.register("new", tmp_path / "new.json5", DEMO_DESCRIPTOR, resolver=resolver)
+    with pytest.raises(NotFound):
+        service.load("new", principal=principal)
+
+
 def test_valid_external_edit_is_adopted(tmp_path, resolver, principal):
     path = copy_config(tmp_path, DEMO_CONFIG)
     service = Service()
@@ -554,6 +669,72 @@ def test_invalid_external_edit_is_restored_and_preserved(tmp_path, resolver, pri
     assert len(conflicts) == 1
     assert b"not-a-bool" in conflicts[0].read_bytes()
     assert "enabled: true" in read(path)
+    assert reread.revision == service.states["demo"].revision
+    next_result = service.set(
+        "demo",
+        "/enabled",
+        "false",
+        expected_revision=reread.revision,
+        expected_descriptor_revision=reread.descriptor_revision,
+        principal=principal,
+    )
+    assert next_result.stored
+
+
+def test_invalid_utf8_primary_skips_bad_backup_and_uses_older_lkg(tmp_path, resolver, principal):
+    path = copy_config(tmp_path, DEMO_CONFIG)
+    service = Service(Settings(backup_depth=3))
+    registration = service.register("demo", path, DEMO_DESCRIPTOR, resolver=resolver)
+    registration.store.backup_path(1).write_bytes(b"\xff")
+    registration.store.backup_path(2).write_bytes(DEMO_CONFIG.encode("utf-8"))
+    path.write_bytes(b"\xfe")
+
+    loaded = service.load("demo", principal=principal)
+
+    assert loaded.loaded == "lkg"
+    assert loaded.effective["enabled"] is True
+    assert "not valid UTF-8" in loaded.reason
+    assert path.read_bytes() == b"\xfe"
+
+
+def test_explicit_lkg_does_not_read_an_absent_primary(tmp_path, resolver, principal):
+    path = copy_config(tmp_path, DEMO_CONFIG)
+    service = Service(Settings(backup_depth=2))
+    registration = service.register("demo", path, DEMO_DESCRIPTOR, resolver=resolver)
+    registration.store.backup_path(1).write_bytes(DEMO_CONFIG.encode("utf-8"))
+    path.unlink()
+
+    loaded = service.load_lkg("demo", principal=principal)
+
+    assert loaded.loaded == "lkg"
+    assert loaded.effective["enabled"] is True
+    assert not path.exists()
+
+
+def test_recovery_failure_never_publishes_success_or_rotates_backups(
+    tmp_path, resolver, principal, monkeypatch
+):
+    path = copy_config(tmp_path, DEMO_CONFIG)
+    service = Service(Settings(backup_depth=2))
+    registration = service.register("demo", path, DEMO_DESCRIPTOR, resolver=resolver)
+    service.load("demo", principal=principal)
+    original_backup = registration.store.backup_path(1)
+    original_backup.write_bytes(b"{ a: 99 }\n")
+    monkeypatch.setattr(
+        registration.store,
+        "_atomic_write",
+        lambda *args, **kwargs: CommitReport(
+            document="demo", committed=False, revision=None, uncertain=True, detail="injected"
+        ),
+    )
+    path.write_text(DEMO_CONFIG.replace("  enabled: true,", "  enabled: nope,"), encoding="utf-8")
+
+    result = service.reread("demo", principal=principal)
+
+    assert result.invalid_on_disk is True
+    assert "restore failed" in result.reason
+    assert original_backup.read_bytes() == b"{ a: 99 }\n"
+    assert "enabled: nope" in read(path)
 
 
 def test_rollback_restores_the_previous_content(demo_dir, service, principal, revisions):

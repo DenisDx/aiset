@@ -87,6 +87,10 @@ class BadRequest(AisetError):
     status = 400
 
 
+class MergeError(BadRequest, ValueError):
+    """An invalid merge request, compatible with legacy `ValueError` callers."""
+
+
 class ParseError(BadRequest):
     """Malformed JSON5/template source, including duplicate object keys."""
 

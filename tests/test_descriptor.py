@@ -289,6 +289,44 @@ def test_fragment_composition_mounts_at_the_path():
     assert "extra" in descriptor.root.children
 
 
+def test_composed_revision_covers_ordered_sources_and_mounts():
+    base = '{descriptor_version:"1.0",root:{type:"object",children:{}}}'
+    first = '{descriptor_version:"1.0",root:{type:"object",children:{x:{type:"int"}}}}'
+    second = '{descriptor_version:"1.0",root:{type:"object",children:{x:{type:"string"}}}}'
+    fragment_a = DescriptorFragment(source=first, mount="/root/children/a")
+    fragment_b = DescriptorFragment(source=first, mount="/root/children/b")
+
+    original = compile_descriptor(base)
+    composed_a = compile_descriptor(base, fragments=[fragment_a])
+    composed_b = compile_descriptor(base, fragments=[fragment_b])
+    repeated = compile_descriptor(base, fragments=[fragment_a])
+    changed = compile_descriptor(
+        base,
+        fragments=[DescriptorFragment(source=second, mount="/root/children/a")],
+    )
+
+    assert composed_a.revision == repeated.revision
+    assert len(
+        {original.revision, composed_a.revision, composed_b.revision, changed.revision}
+    ) == 4
+
+
+def test_typedef_source_changes_composed_revision():
+    base = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'value:{type:"text"}}}}'
+    )
+    template_int = (
+        '{descriptor_version:"1.0",root:{type:"int",typedef:"text"}}'
+    )
+    template_string = (
+        '{descriptor_version:"1.0",root:{type:"string",typedef:"text"}}'
+    )
+    assert compile_descriptor(base, typedef_sources=[template_int]).revision != (
+        compile_descriptor(base, typedef_sources=[template_string]).revision
+    )
+
+
 def test_conflicting_fragment_is_an_error():
     base = '{ descriptor_version: "1.0", root: { type: "object", children: { a: { type: "string" } } } }'
     fragment = '{ descriptor_version: "1.0", root: { type: "object", children: { a: { type: "int" } } } }'
@@ -712,6 +750,61 @@ def test_localized_text_accepts_both_forms_and_keeps_the_string_default():
     assert retries.title_localized["default"] == "ru"
     assert retries.describe(locale="ru")["description"] == "Повторы"
     assert retries.describe(locale="ru")["title"] == "Число повторов"
+
+
+def test_language_profile_rejects_reserved_four_letter_primary_and_normalizes():
+    source = (
+        '{descriptor_version:"1.0",default_language:"en",root:{type:"object",'
+        'children:{a:{type:"int",description:{text:{'
+        'en:"English",ru-RU:"Русский",zh-hans:"简体",x-private:"Private"}}}}}}'
+    )
+    descriptor = compile_descriptor(source, strict=True)
+    field = descriptor.root.children["a"]
+    assert field.describe(locale="ru-RU")["description"] == "Русский"
+    assert field.describe(locale="ru-RU-x-extra")["description"] == "Русский"
+    assert field.describe(locale="zh-Hans-CN")["description"] == "简体"
+    assert field.describe(locale="x-private")["description"] == "Private"
+    invalid = source.replace('default_language:"en"', 'default_language:"root"')
+    assert not validate_descriptor(invalid, mode="strict").valid
+
+
+def test_localized_key_uses_host_translation_precedence_and_literal_fallback():
+    descriptor = compile_descriptor(
+        """{descriptor_version:"1.0",default_language:"en",root:{
+          type:"object",children:{
+            object:{type:"int",description:{key:"settings.object",
+              text:{en:"Inline English",ru:"Inline Russian"}}},
+            literal:{type:"int",description:"Literal key"}
+          }}}""",
+        strict=True,
+    )
+    calls = []
+
+    def translate(key, locale):
+        calls.append((key, locale))
+        return {
+            ("settings.object", "ru"): "Host Russian",
+            ("settings.object", "en"): "Host English",
+            ("Literal key", "ru-RU"): "Literal Russian",
+        }.get((key, locale))
+
+    field = descriptor.root.children["object"]
+    assert field.describe(locale="ru-RU", translator=translate)["description"] == "Host Russian"
+    assert field.describe(locale="de", translator=translate)["description"] == "Host English"
+    literal = descriptor.root.children["literal"]
+    assert literal.describe(locale="ru-RU", translator=translate)["description"] == "Literal Russian"
+    assert ("settings.object", "ru") in calls
+    localized = field.description_localized
+    assert localized["key"] == "settings.object"
+
+
+def test_localized_key_must_be_nonempty():
+    source = (
+        '{descriptor_version:"1.0",default_language:"en",root:{type:"object",'
+        'children:{a:{type:"int",description:{key:"  ",text:{en:"Hi"}}}}}}'
+    )
+    diagnostic = validate_descriptor(source, mode="strict")
+    assert any(issue.path.endswith("/description/key") for issue in diagnostic.issues)
 
 
 def test_localized_text_export_flattens_to_the_default_string():

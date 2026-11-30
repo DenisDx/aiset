@@ -200,6 +200,7 @@
     this.document = options.document;
     this.apiBase = options.apiBase || "/api/settings";
     this.view = options.view || "source";
+    this.locale = options.locale || "";
     this.lifecycle = options.lifecycle || [];
     this.hostRoutes = options.hostRoutes || {};
     this.agents = options.agents || null;
@@ -847,8 +848,10 @@
       this.stageOperations([], "user");
     }
     this._setStatus("pending", "Loading configuration...");
-    return request(this.apiBase, "GET", "/tree?document=" + encodeURIComponent(this.document) +
-                   "&view=" + encodeURIComponent(this.view))
+    var query = "/tree?document=" + encodeURIComponent(this.document) +
+                "&view=" + encodeURIComponent(this.view);
+    if (this.locale) { query += "&locale=" + encodeURIComponent(this.locale); }
+    return request(this.apiBase, "GET", query)
       .then(function (tree) {
         self.tree = tree;
         self.revision = tree.revision;

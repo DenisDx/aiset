@@ -123,6 +123,29 @@ def test_array_items_are_validated(descriptor):
     assert rules(check(descriptor, "/items", ["x"])) == {"type"}
 
 
+def test_unique_items_uses_indexed_structural_equality(monkeypatch):
+    from aiset import validator
+
+    node = compile_descriptor(
+        '{descriptor_version:"1.0",root:{type:"array",children:{type:"any"},unique_items:true}}'
+    ).root
+    monkeypatch.setattr(
+        validator,
+        "_same",
+        lambda *args: (_ for _ in ()).throw(AssertionError("quadratic comparison used")),
+    )
+    assert validate_document(list(range(10_000)), node) == []
+
+
+def test_unique_items_preserves_type_and_structural_semantics():
+    node = compile_descriptor(
+        '{descriptor_version:"1.0",root:{type:"array",children:{type:"any"},unique_items:true}}'
+    ).root
+    assert validate_document([True, 1], node) == []
+    assert validate_document([{"a": [1, 2], "b": 3}, {"b": 3, "a": [1, 2]}], node)[0].path == "/0"
+    assert validate_document([1, 1.0], node)[0].path == "/0"
+
+
 def test_children_options_accept_alternatives(descriptor):
     assert check(descriptor, "/mixed", ["a", 1, "b"]) == []
     assert "union" in rules(check(descriptor, "/mixed", [1.5]))

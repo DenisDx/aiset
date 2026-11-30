@@ -13,12 +13,13 @@ import hashlib
 import os
 import shutil
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .errors import LockTimeout, PayloadTooLarge, StorageError
+from .errors import LockTimeout, NotFound, PayloadTooLarge, RevisionConflict, StorageError
 from .validator import Limits
 
 
@@ -192,7 +193,7 @@ class Store:
         try:
             return self.path.read_bytes()
         except FileNotFoundError as exc:
-            raise StorageError(f"Document {self.document_id!r} does not exist") from exc
+            raise NotFound(f"Document {self.document_id!r} does not exist") from exc
         except OSError as exc:
             raise StorageError(f"Cannot read {self.path.name}: {exc.strerror}") from exc
 
@@ -307,11 +308,56 @@ class Store:
             raise PayloadTooLarge(f"Document exceeds {self.settings.limits.max_file_size} bytes")
         return self._atomic_write(data, audit=audit)
 
+    def create_if_absent(
+        self,
+        data: bytes,
+        *,
+        validator: Callable[[bytes], None],
+    ) -> CommitReport:
+        """Atomically create one registered document, never replacing it."""
+        if len(data) > self.settings.limits.max_file_size:
+            raise PayloadTooLarge(f"Document exceeds {self.settings.limits.max_file_size} bytes")
+        with self.lock():
+            if self.path.exists() or self.path.is_symlink():
+                raise RevisionConflict(f"Document {self.document_id!r} already exists")
+            validator(data)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_name(
+                f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                with open(temp, "xb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(temp, self.path)
+                except FileExistsError as exc:
+                    raise RevisionConflict(
+                        f"Document {self.document_id!r} was created concurrently"
+                    ) from exc
+                self._sync_directory()
+                if self.read_bytes() != data:
+                    raise StorageError("Created document differs from validated bytes")
+                return CommitReport(
+                    document=self.document_id,
+                    committed=True,
+                    revision=revision_of_bytes(data),
+                )
+            except OSError as exc:
+                raise StorageError(f"Cannot create {self.path.name}: {exc.strerror}") from exc
+            finally:
+                temp.unlink(missing_ok=True)
+
     def _atomic_write(
-        self, data: bytes, *, audit: Callable[[str, dict[str, Any]], None] | None = None
+        self,
+        data: bytes,
+        *,
+        audit: Callable[[str, dict[str, Any]], None] | None = None,
+        rotate_backup: bool = True,
     ) -> CommitReport:
         current = self.read_bytes() if self.path.exists() else b""
-        if not self.backup_done and current:
+        if rotate_backup and not self.backup_done and current:
             self.rotate_backups(current)
             self.backup_done = True
         new_revision = revision_of_bytes(data)
@@ -355,24 +401,70 @@ class Store:
         finally:
             os.close(directory)
 
-    def restore_backup(self, level: int = 1) -> bytes:
+    def recover(
+        self,
+        expected_revision: str,
+        data: bytes,
+        *,
+        validator: Callable[[bytes], None],
+        audit: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> tuple[CommitReport, Path]:
+        """Preserve rejected bytes and replace them without rotating the backup chain."""
+        with self.lock():
+            rejected = self.read_bytes()
+            if revision_of_bytes(rejected) != expected_revision:
+                raise StorageError("The rejected document changed before recovery")
+            validator(data)
+            conflicted = self.save_conflicted(rejected)
+            if self.read_bytes() != rejected:
+                raise StorageError("The rejected document changed while it was preserved")
+            report = self._atomic_write(data, audit=audit, rotate_backup=False)
+            if not report.committed:
+                raise StorageError(
+                    "Recovery could not persist the last valid configuration",
+                    detail=report.detail,
+                )
+            if self.read_bytes() != data:
+                raise StorageError("Recovery wrote bytes different from the validated replacement")
+            return report, conflicted
+
+    def restore_backup(
+        self,
+        level: int = 1,
+        *,
+        expected_revision: str | None = None,
+        validator: Callable[[bytes], None] | None = None,
+    ) -> bytes:
         """Restore the newest valid backup as the current file (rollback).
 
         The consumed entry is removed and the rest of the chain shifts up one
         level, so the last change is undone as if it had never happened.
         """
-        source = self.backup_path(level)
-        if not source.exists():
-            raise StorageError("No backup is available for rollback")
-        data = source.read_bytes()
-        self.backup_done = True  # a rollback does not start a new editing session
-        source.unlink()
-        for deeper in range(level + 1, self.settings.backup_depth + 1):
-            candidate = self.backup_path(deeper)
-            if candidate.exists():
-                os.replace(candidate, self.backup_path(deeper - 1))
-        self.write_unchecked(data)
-        return data
+        with self.lock():
+            if expected_revision is not None:
+                current = self.read_bytes()
+                if revision_of_bytes(current) != expected_revision:
+                    raise StorageError("The document changed before rollback")
+            source = self.backup_path(level)
+            if not source.exists():
+                raise StorageError("No backup is available for rollback")
+            data = source.read_bytes()
+            if validator is not None:
+                validator(data)
+            report = self._atomic_write(data, rotate_backup=False)
+            if not report.committed:
+                raise StorageError(
+                    "Rollback could not persist the backup", detail=report.detail
+                )
+            if self.read_bytes() != data:
+                raise StorageError("Rollback wrote bytes different from the validated backup")
+            source.unlink()
+            for deeper in range(level + 1, self.settings.backup_depth + 1):
+                candidate = self.backup_path(deeper)
+                if candidate.exists():
+                    os.replace(candidate, self.backup_path(deeper - 1))
+            self.backup_done = True
+            return data
 
     def copy_example(self, example: Path, target: Path) -> bool:
         """Seed an editable file from a tracked example only when it is absent."""

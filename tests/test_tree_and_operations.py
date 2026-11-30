@@ -105,6 +105,30 @@ def test_tree_marks_read_only_and_secret_nodes(service):
     assert paths["/credentials"]["capabilities"]["edit"] is False
 
 
+def test_tree_capabilities_distinguish_real_add_and_remove_actions(tmp_path):
+    target = tmp_path / "capabilities.json5"
+    target.write_text(
+        '{closed:{a:1},fixed:[1],initialised_read_only:1}', encoding="utf-8"
+    )
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'closed:{type:"object",children:{a:{type:"int"}}},'
+        'fixed:{type:"array",const:[1],children:{type:"int"}},'
+        'initialised_read_only:{type:"int",read_only:true},'
+        'absent_read_only:{type:"int",read_only:true}}}}'
+    )
+    svc = Service()
+    svc.register("caps", target, descriptor)
+    tree = svc.tree("caps", principal=Principal.demo())["node"]
+    children = {child["path"]: child for child in tree["children"]}
+
+    assert children["/closed"]["capabilities"]["add_child"] is False
+    assert children["/fixed"]["capabilities"]["remove"] is False
+    assert children["/fixed"]["capabilities"]["edit"] is False
+    assert children["/initialised_read_only"]["capabilities"]["edit"] is False
+    assert children["/absent_read_only"]["capabilities"]["edit"] is True
+
+
 def test_tree_shows_secret_values_with_permission(service, principal):
     tree = service.tree("demo", "/credentials", principal=principal)
     nodes = {node["path"]: node for node in _flatten(tree["node"])}
@@ -541,6 +565,67 @@ def test_batch_rejects_secret_write_for_restricted_principal(service, principal)
         )
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_parent_replacement_cannot_remove_a_secret_descendant(
+    tmp_path, batch
+):
+    target = tmp_path / "secret.json5"
+    target.write_text('{credentials:{api_key:"secret"}}', encoding="utf-8")
+    service = Service()
+    service.register(
+        "secret",
+        target,
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'credentials:{type:"object",children:{api_key:{type:"string",secret:true}}}}}}',
+    )
+    loaded = service.load("secret", principal=Principal.demo())
+    operation = {"op": "set", "path": "/credentials", "value_text": "{}"}
+    with pytest.raises(SecretAccessDenied):
+        if batch:
+            service.apply_operations(
+                "secret",
+                [operation],
+                expected_revision=loaded.revision,
+                expected_descriptor_revision=loaded.descriptor_revision,
+                principal=WRITER,
+            )
+        else:
+            service.set(
+                "secret",
+                operation["path"],
+                operation["value_text"],
+                expected_revision=loaded.revision,
+                expected_descriptor_revision=loaded.descriptor_revision,
+                principal=WRITER,
+            )
+
+
+def test_batch_authorizes_an_escaped_dynamic_key_after_decoding(tmp_path):
+    target = tmp_path / "keys.json5"
+    target.write_text("{values:{}}", encoding="utf-8")
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'values:{type:"object",key_pattern:"^[a-z/]+$",'
+        'additional_children:{type:"int"}}}}}'
+    )
+    service = Service()
+    service.register("keys", target, descriptor)
+    principal = Principal.demo()
+    loaded = service.load("keys", principal=principal)
+
+    service.apply_operations(
+        "keys",
+        [{"op": "add", "path": "/values/a~1b", "value_text": "1"}],
+        expected_revision=loaded.revision,
+        expected_descriptor_revision=loaded.descriptor_revision,
+        principal=principal,
+    )
+
+    assert Document(target.read_text()).stored_value(
+        Document(target.read_text()).root
+    )["values"] == {"a/b": 1}
+
+
 def test_batch_stale_revision_conflicts(service, principal):
     service.set(
         "demo",
@@ -810,3 +895,32 @@ def test_tree_resolves_localized_text_for_a_locale(tmp_path, resolver):
     assert localized["description"] == "Повторы"
     assert localized["title"] == "Число повторов"
     assert field("de")["description"] == "Retries"
+
+
+def test_tree_and_get_accept_host_translation_callbacks(tmp_path, resolver):
+    target = tmp_path / "i18n.json5"
+    target.write_text("{value:1}", encoding="utf-8")
+    svc = Service()
+    svc.register(
+        "i18n",
+        target,
+        """{descriptor_version:"1.0",default_language:"en",
+          root:{type:"object",children:{value:{
+            type:"int",description:{key:"settings.value",text:{en:"Value",ru:"Значение"}}
+          }}}}""",
+        resolver=resolver,
+    )
+    principal = Principal.demo()
+    translate = lambda key, locale: (
+        "Translated" if (key, locale) == ("settings.value", "ru") else None
+    )
+
+    tree = svc.tree(
+        "i18n", principal=principal, locale="ru-RU", translator=translate
+    )
+    result = svc.get(
+        "i18n", "/value", principal=principal, locale="ru-RU", translator=translate
+    )
+
+    assert tree["node"]["children"][0]["field"]["description"] == "Translated"
+    assert result.field["description"] == "Translated"

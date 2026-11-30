@@ -96,6 +96,20 @@ assert result.stored and result.application_state == "applied"
 merged = merge({"a": {"b": 1}}, {"a": {"c": 2}})
 ```
 
+For layer imports, arrays are still replaced by default. Opt into the stable
+element union with `array_mode="both"` or `array_mode="object"`:
+
+```python
+merge([{"id": 1}, 2], [{"id": "1"}, 3], array_mode="both")
+merge_import(loaded, existing, descriptor.root,
+             preserve_local_secrets=True, can_import_secret=False)
+```
+
+`merge_import` is a separate descriptor-aware pass: it preserves existing local
+secrets by default and reports provenance, without exposing secret values in
+diagnostics. Invalid merge options remain catchable as `ValueError` while also
+carrying the transport error code `BAD_REQUEST`.
+
 The HTTP adapter is a dependency-free WSGI application, so a host can mount it
 inside its own authenticated server, and the demo serves the same app:
 
@@ -148,6 +162,11 @@ clicking a result expands the whole path, scrolls to the row and focuses it.
 line at the bottom of the same sticky strip shows the path to the topmost
 visible row (`getContextPath`, plus a `contextchange` event).
 
+Pass `locale` to `mountTree` (and through Python `service.tree`/`service.get`);
+reload requests retain it. Localized wrappers may add a nonempty shared `key`
+for a host translator. Language lookup uses RFC 4647 truncation, such as
+`ru-RU` to `ru`; four-letter primary language subtags are rejected.
+
 Objects and arrays are edited through their children; with `valuesAsText` (or
 `setValuesAsText(true)`) every composite node additionally shows its stored
 source fragment as a read-only text block, and with `showAbsent` (or
@@ -185,6 +204,20 @@ A staged batch is not a transaction system: there is no partial commit, and a
 failing operation writes nothing. HTTP: `POST /api/settings/operations` and
 `POST /api/settings/operations/validate`; the tree snapshot is
 `GET /api/settings/tree`.
+
+An allowlisted file may be seeded explicitly with
+`POST /api/settings/document/create`. The request supplies the complete
+`source` and current `expected_descriptor_revision`; an existing file returns
+`409` and is never replaced. A normal load of an absent registered file remains
+`404`.
+
+## Bound Config views
+
+`Config.load(..., mount="plugin")` keeps `editable_data` as the original
+document and exposes the mounted layer through `data`. `reload()` rebuilds that
+view, and `update()` retains the service binding. Persistence is intentionally
+explicit: `save(pointer=..., value_text=...)` writes through `service.set`.
+Derived or merged `data` is never reserialized over the document root.
 
 ## Repository layout
 

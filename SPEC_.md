@@ -470,3 +470,85 @@ Approval: confirmed by the project owner on 2026-11-11
 State: implemented
 Change: `description` and `title` accept either a string (unchanged, the compatible default) or an object `{ default?, text: { <language-tag>: <non-empty string> } }`. The object requires a non-empty `text` map; `default` names the fallback language and, when absent, the descriptor envelope's new optional `default_language` property supplies it. An object that cannot resolve to a string is a descriptor error. Tags are BCP-47 and compared case-insensitively after normalization; malformed tags and unknown keys inside the object are descriptor errors. A locale-unaware consumer, including the authorized descriptor export, receives the default-language string; the source file is never modified. The tree snapshot accepts an optional `locale` and carries both the resolved text and the full localized map. The string form remains unchanged and is still looked up as a translation key by a locale-aware host.
 Reference: `proposal_improvement8.md` F1; verification in `IMPLEMENTATION_LOG.md`.
+
+---
+
+## Conditional creation and composition-aware descriptors
+
+Affected: SPEC.md 7.3, 8 and 4.6 compilation/revision rules.
+Approval: project owner approved the proposal_1 compatibility decisions on 2026-11-30.
+State: implemented
+Change: A registered but absent document returns `NOT_FOUND` on ordinary load.
+`create(document_id, source, expected_descriptor_revision, principal)` and the
+corresponding `POST .../document/create` perform permissioned whole-document
+validation and an exclusive create that never replaces existing bytes. A
+descriptor revision with typedef sources or fragments includes their ordered
+contents and fragment mounts; the historical single-source token is unchanged.
+Reference: `proposal_1.md` P5 and P3; `SPEC_service.md` sections 3, 4, 9 and 10.
+
+## Recovery, mutation authorization and authorized projections
+
+Affected: SPEC.md 7.3, 8.1, 10.4 and 14.8; SPEC_.md correction 1.
+Approval: project owner assigned all correction work in `proposal_1.md` on 2026-11-30.
+State: implemented
+Change: Recovery and rollback validate replacement bytes and confirm their
+commit before publishing success or consuming a backup. Recovery preserves a
+rejected copy without rotating the backup chain. Invalid UTF-8 is invalid
+input and undecodable backups are skipped. Every edit authorizes the actual
+before/after source diff, including created and removed descendants. Whole
+`load`/LKG, `get`, descriptor, tree and subscription projections omit
+inaccessible secret values and value-bearing metadata while preserving
+permitted siblings.
+Reference: `proposal_1.md` P2 and P3; `test.sh`.
+
+## Union conversion order
+
+Affected: SPEC_.md Correction 7, resolution of an object member typed as union.
+Approval: project owner approved the first-successful-conversion decision on 2026-11-30.
+State: implemented
+Change: When several alternatives declare the same member and its stored value
+is a template, conversions are attempted in declaration order. The first
+successful conversion supplies the resolution hint; diagnostics and provenance
+from discarded alternatives are not published. Non-template stored values
+continue to use their structural shape. Complete alternative validation remains
+authoritative.
+Reference: `proposal_1.md` P4.
+
+## Locale negotiation and stable translation keys
+
+Affected: SPEC_.md "Localized descriptor text".
+Approval: project owner approved the proposal_1 locale decision on 2026-11-30.
+State: implemented
+Change: Language primaries are 2-3 or 5-8 ASCII letters; reserved four-letter
+primaries are invalid and `x-*` private use is supported. Locale lookup follows
+RFC 4647 truncation. A localized wrapper may contain a nonempty `key`; Python
+translation lookup by key precedes active inline text, then uses the
+default-language translator and inline fallback. String text remains a valid
+literal key. Comments are never translated and translations are single-pass.
+Reference: `proposal_1.md` P6; `SPEC_service.md` section 19.
+
+## Array merge modes and secret-safe import
+
+Affected: SPEC.md 10.1 merge and SPEC_.md Correction 5.
+Approval: project owner approved library-only F4 implementation on 2026-11-30.
+State: implemented
+Change: `merge` keeps `array_mode="replace"` as the default and additionally
+supports stable base-first `"both"` and `"object"` modes; `prefer` selects a
+duplicate's representation. A separate `merge_import` operation accepts
+`load_preference`, descriptor-aware secret preservation, element provenance and
+an explicit authorization for import-only secrets. Template identity remains
+opaque and diagnostics never contain secret values. `MergeError` is catchable
+as both `ValueError` and the transport `BAD_REQUEST` hierarchy.
+Reference: `proposal_1.md` P5 and P7; `SPEC_service.md` sections 14-15.
+
+## JSON5 separator compatibility
+
+Affected: SPEC.md 7.1 and JSON5 grammar gate.
+Approval: project owner assigned all correction work in `proposal_1.md` on 2026-11-30.
+State: implemented
+Change: Container members require commas. Whitespace and comments are valid
+before and after the colon, comma and closing delimiter. Files that previously
+relied on parser-accepted missing commas now fail with a positioned
+`PARSE_ERROR`; nested object replacements preserve owned comment bytes or refuse
+with `COMMENT_PRESERVATION_CONFLICT`.
+Reference: `proposal_1.md` P1.

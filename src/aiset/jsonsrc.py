@@ -328,6 +328,7 @@ class _Parser:
                 node.end = self.pos
                 return node
             label, key_start, key_end, key_raw = self.parse_key()
+            key_trivia = self.skip_trivia()
             if label in seen:
                 line, column = self.document.line_col(key_start)
                 raise ParseError(
@@ -338,14 +339,32 @@ class _Parser:
             if self.peek() != ":":
                 raise self.fail("Expected ':' after an object key")
             self.pos += 1
-            mid = self.skip_trivia()
+            mid = key_trivia + self.skip_trivia()
             value = self.parse_value()
             opening, value.opening_comments = value.opening_comments, []
-            comma_pos = None
-            if self.peek() == ",":
-                comma_pos = self.pos
+            separator_trivia = self.skip_trivia()
+            if self.peek() == "}":
+                node.block_end.extend(
+                    comment
+                    for comment in opening + separator_trivia
+                    if "\n" in self.text[value.end : comment.start]
+                )
+                trailing = [
+                    comment
+                    for comment in opening + separator_trivia
+                    if "\n" not in self.text[value.end : comment.start]
+                ]
+                node.members.append(
+                    Member(label, key_raw, key_start, key_end, value, pending, mid, trailing, None)
+                )
                 self.pos += 1
-            trailing = opening + self.take_same_line_comments()
+                node.end = self.pos
+                return node
+            if self.peek() != ",":
+                raise self.fail("Expected ',' between object members")
+            comma_pos = self.pos
+            self.pos += 1
+            trailing = opening + separator_trivia + self.take_same_line_comments()
             node.members.append(
                 Member(label, key_raw, key_start, key_end, value, pending, mid, trailing, comma_pos)
             )
@@ -366,11 +385,27 @@ class _Parser:
                 return node
             value = self.parse_value()
             opening, value.opening_comments = value.opening_comments, []
-            comma_pos = None
-            if self.peek() == ",":
-                comma_pos = self.pos
+            separator_trivia = self.skip_trivia()
+            if self.peek() == "]":
+                node.block_end.extend(
+                    comment
+                    for comment in opening + separator_trivia
+                    if "\n" in self.text[value.end : comment.start]
+                )
+                trailing = [
+                    comment
+                    for comment in opening + separator_trivia
+                    if "\n" not in self.text[value.end : comment.start]
+                ]
+                node.items.append(Item(value, pending, trailing, None))
                 self.pos += 1
-            trailing = opening + self.take_same_line_comments()
+                node.end = self.pos
+                return node
+            if self.peek() != ",":
+                raise self.fail("Expected ',' between array items")
+            comma_pos = self.pos
+            self.pos += 1
+            trailing = opening + separator_trivia + self.take_same_line_comments()
             node.items.append(Item(value, pending, trailing, comma_pos))
 
     def parse_key(self) -> tuple[str, int, int, str]:
@@ -444,9 +479,19 @@ class _Parser:
 
     def parse_template(self) -> TemplateNode:
         start = self.pos
-        end = self.text.find("}", self.pos + 2)
-        if end < 0:
+        depth = 1
+        index = self.pos + 2
+        while index < len(self.text) and depth:
+            if self.text.startswith("${", index):
+                depth += 1
+                index += 2
+                continue
+            if self.text[index] == "}":
+                depth -= 1
+            index += 1
+        if depth:
             raise self.fail("Unterminated template token", start)
+        end = index - 1
         inner = self.text[start + 2 : end]
         self.pos = end + 1
         match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?", inner, re.DOTALL)
@@ -861,8 +906,18 @@ class Document:
                     f"{new_member.label!r} at {pointer}"
                 )
             used.add(new_member.label)
+            child_pointer = f"{pointer}/{escape(new_member.label)}"
+            replacement = self._replacement_text(
+                old_member.node,
+                fragment,
+                new_member.node,
+                old_member.leading + old_member.mid + old_member.trailing,
+                child_pointer,
+            )
             chunks.append(
-                _chunk_with_old_comments(fragment, old_member, new_member, comma)
+                _chunk_with_old_comments(
+                    fragment, old_member, new_member, comma, value_text=replacement
+                )
             )
 
         missing = [
@@ -876,7 +931,13 @@ class Document:
             )
         multiline = "\n" in old_text or "\n" in fragment.source_of(submitted)
         return _build_object_body(
-            self, old, chunks, multiline, self.base_indent_at(old.start), self._indent_unit(old)
+            self,
+            old,
+            chunks,
+            multiline,
+            self.base_indent_at(old.start),
+            self._indent_unit(old),
+            submitted_block_end=submitted.block_end,
         )
 
     def _array_replacement(
@@ -1125,33 +1186,46 @@ def _submitted_chunk(document: Document, member: Member, comma: str = ",") -> st
     return "\n".join(_member_lines(document, member, comma))
 
 
-def _keep_only_absent(comments: list[Comment], submitted: str) -> list[Comment]:
-    """Re-attach an original comment unless the submitted text already carries it.
-
-    A comment that the client sent back inside the value keeps its own position;
-    adding it a second time would duplicate it (SPEC.md 7.1).
-    """
-    return [comment for comment in comments if comment.text not in submitted]
-
-
 def _chunk_with_old_comments(
-    document: Document, old_member: Member, new_member: Member, comma: str = ","
+    document: Document,
+    old_member: Member,
+    new_member: Member,
+    comma: str = ",",
+    *,
+    value_text: str | None = None,
 ) -> str:
     """Relative source of a submitted member carrying the original trivia."""
-    submitted = document.source_of(new_member.node)
+    submitted = document.source_of(new_member.node) if value_text is None else value_text
     value = deindent(submitted, len(document.base_indent_at(new_member.node.start))).split("\n")
-    mid = "".join(
-        f"{comment.text} " for comment in _keep_only_absent(old_member.mid, submitted)
-    )
-    trailing = "".join(
-        f" {comment.text}" for comment in _keep_only_absent(old_member.trailing, submitted)
-    )
+    new_mid = "".join(f"{comment.text} " for comment in new_member.mid)
+    new_trailing = "".join(f" {comment.text}" for comment in new_member.trailing)
+    mid = "".join(f"{comment.text} " for comment in _missing_comments(
+        old_member.mid, new_member.mid
+    )) + new_mid
+    trailing = "".join(f" {comment.text}" for comment in _missing_comments(
+        old_member.trailing, new_member.trailing
+    )) + new_trailing
     value[0] = f"{new_member.key_raw}: {mid}{value[0]}"
     value[-1] = value[-1] + comma + trailing
-    lines = [comment.text for comment in new_member.leading]
-    lines.extend(comment.text for comment in _keep_only_absent(old_member.leading, submitted))
+    lines = [comment.text for comment in _missing_comments(
+        old_member.leading, new_member.leading
+    )]
+    lines.extend(comment.text for comment in new_member.leading)
     lines.extend(value)
     return "\n".join(lines)
+
+
+def _missing_comments(old: list[Comment], new: list[Comment]) -> list[Comment]:
+    """Old comments not carried by the same owner and byte sequence."""
+    available = [(comment.kind, comment.text) for comment in new]
+    missing: list[Comment] = []
+    for comment in old:
+        identity = (comment.kind, comment.text)
+        if identity in available:
+            available.remove(identity)
+        else:
+            missing.append(comment)
+    return missing
 
 
 def _build_object_body(
@@ -1161,20 +1235,26 @@ def _build_object_body(
     multiline: bool,
     base_indent: str,
     unit: str,
+    *,
+    submitted_block_end: list[Comment] | None = None,
 ) -> str:
     """Assemble the replacement text of an object, keeping its comments."""
     if not multiline:
         body = " ".join(chunk.replace("\n", " ").strip() for chunk in chunks)
         return "{" + body + "}"
 
+    newline = "\r\n" if "\r\n" in document.source_of(old) else "\n"
     entry_indent = _inner_indent(document, old, base_indent, unit)
     lines = ["{"]
     for chunk in chunks:
-        lines.append("\n".join(entry_indent + line for line in chunk.split("\n")))
-    for comment in old.block_end:
+        lines.append(newline.join(entry_indent + line for line in chunk.splitlines()))
+    submitted_block_end = submitted_block_end or []
+    for comment in _missing_comments(old.block_end, submitted_block_end):
+        lines.append(entry_indent + comment.text)
+    for comment in submitted_block_end:
         lines.append(entry_indent + comment.text)
     lines.append(base_indent + "}")
-    return "\n".join(lines)
+    return newline.join(lines)
 
 
 def parse(text: str, *, origin: str = "<memory>") -> Document:

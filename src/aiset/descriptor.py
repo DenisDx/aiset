@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .errors import DescriptorError, InvalidDescriptor
 from .jsonsrc import Document
@@ -33,9 +33,10 @@ PRESENTATIONS = ("modal", "wizard")
 SCOPES = ("node", "subtree")
 
 ENVELOPE_KEYS = ("descriptor_version", "project", "config_version", "default_language", "root")
-LOCALIZED_KEYS = ("text", "default")
+LOCALIZED_KEYS = ("text", "default", "key")
 _LANGUAGE_RE = re.compile(
-    r"^(?:[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*|x(?:-[A-Za-z0-9]{1,8})+)$"
+    r"^(?:(?:[A-Za-z]{2,3}|[A-Za-z]{5,8})(?:-[A-Za-z0-9]{1,8})*"
+    r"|x(?:-[A-Za-z0-9]{1,8})+)$"
 )
 
 
@@ -81,21 +82,62 @@ def _localized_text(
         default_tag = next(iter(normalized))
     if default_tag is None:
         return None, None
-    return normalized[default_tag], {"default": default_tag, "text": normalized}
+    localized = {"default": default_tag, "text": normalized}
+    key = value.get("key")
+    if isinstance(key, str) and key.strip():
+        localized["key"] = key
+    return normalized[default_tag], localized
 
 
 def _resolve_localized(
-    localized: dict[str, Any] | None, default_text: str | None, locale: str | None
+    localized: dict[str, Any] | None,
+    default_text: str | None,
+    locale: str | None,
+    translator: Callable[[str, str], str | None] | None = None,
 ) -> str | None:
-    """Resolve a localized value for one locale, falling back to its default."""
+    """Resolve host translation, inline locale and default-language fallbacks."""
     if not localized:
+        if locale and translator and default_text is not None:
+            for candidate in _locale_fallbacks(locale):
+                translated = translator(default_text, candidate)
+                if isinstance(translated, str) and translated:
+                    return translated
         return default_text
     text = localized.get("text") or {}
+    key = localized.get("key")
     if locale:
         normalized = normalize_language_tag(locale)
-        if normalized in text:
-            return text[normalized]
+        if normalized is not None:
+            for candidate in _locale_fallbacks(normalized):
+                if key and translator:
+                    translated = translator(key, candidate)
+                    if isinstance(translated, str) and translated:
+                        return translated
+                if candidate in text:
+                    return text[candidate]
+    default = localized.get("default")
+    if key and translator and isinstance(default, str):
+        translated = translator(key, default)
+        if isinstance(translated, str) and translated:
+            return translated
     return default_text
+
+
+def _locale_fallbacks(locale: str) -> list[str]:
+    """RFC 4647 lookup candidates, most specific first."""
+    normalized = normalize_language_tag(locale)
+    if normalized is None:
+        return []
+    parts = normalized.split("-")
+    candidates: list[str] = []
+    while parts:
+        candidate = "-".join(parts)
+        if candidate not in candidates:
+            candidates.append(candidate)
+        parts.pop()
+        while parts and len(parts[-1]) == 1:
+            parts.pop()
+    return candidates
 
 
 ENV_KEYS = ("allowed", "convert")
@@ -299,43 +341,73 @@ class Node:
         return self.type not in ("object", "array", "union")
 
     def describe(
-        self, *, locale: str | None = None, include_localized: bool = False
+        self,
+        *,
+        locale: str | None = None,
+        translator: Callable[[str, str], str | None] | None = None,
+        include_localized: bool = False,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
         """Field metadata; an optional locale selects localized text."""
         out: dict[str, Any] = {"type": self.type}
-        for key, value in (
-            ("description", _resolve_localized(self.description_localized, self.description, locale)),
-            ("title", _resolve_localized(self.title_localized, self.title, locale)),
+        text_fields = () if redact_secrets and self.secret else (
+            (
+                "description",
+                _resolve_localized(
+                    self.description_localized, self.description, locale, translator
+                ),
+            ),
+            (
+                "title",
+                _resolve_localized(
+                    self.title_localized, self.title, locale, translator
+                ),
+            ),
+        )
+        for key, value in text_fields + (
             ("required", self.required),
             ("nullable", self.nullable),
-            ("default", self.default),
-            ("enum", self.enum),
-            ("const", self.const),
-            ("minimum", self.minimum),
-            ("maximum", self.maximum),
-            ("min_length", self.min_length),
-            ("max_length", self.max_length),
-            ("pattern", self.pattern),
-            ("min_items", self.min_items),
-            ("max_items", self.max_items),
-            ("unique_items", self.unique_items),
+            ("default", None if redact_secrets and self.secret else self.default),
+            ("enum", None if redact_secrets and self.secret else self.enum),
+            ("const", None if redact_secrets and self.secret else self.const),
+            ("minimum", None if redact_secrets and self.secret else self.minimum),
+            ("maximum", None if redact_secrets and self.secret else self.maximum),
+            ("min_length", None if redact_secrets and self.secret else self.min_length),
+            ("max_length", None if redact_secrets and self.secret else self.max_length),
+            ("pattern", None if redact_secrets and self.secret else self.pattern),
+            ("min_items", None if redact_secrets and self.secret else self.min_items),
+            ("max_items", None if redact_secrets and self.secret else self.max_items),
+            ("unique_items", None if redact_secrets and self.secret else self.unique_items),
             ("apply", self.apply),
             ("secret", self.secret),
             ("read_only", self.read_only),
         ):
             if value is not None:
                 out[key] = value
-        if include_localized and self.description_localized is not None:
+        if (
+            include_localized
+            and not (redact_secrets and self.secret)
+            and self.description_localized is not None
+        ):
             out["description_localized"] = dict(self.description_localized)
-        if include_localized and self.title_localized is not None:
+        if (
+            include_localized
+            and not (redact_secrets and self.secret)
+            and self.title_localized is not None
+        ):
             out["title_localized"] = dict(self.title_localized)
-        if self.env_allowed:
+        if self.env_allowed and not (redact_secrets and self.secret):
             out["env"] = {"allowed": True}
             if self.env_convert:
                 out["env"]["convert"] = self.env_convert
         if self.children:
             out["children"] = {
-                name: node.describe(locale=locale, include_localized=include_localized)
+                name: node.describe(
+                    locale=locale,
+                    translator=translator,
+                    include_localized=include_localized,
+                    redact_secrets=redact_secrets,
+                )
                 for name, node in self.children.items()
             }
         if self.item_node is not None and self.type == "array":
@@ -343,31 +415,42 @@ class Node:
             # that shape to offer the right control for a new entry, and the
             # descriptor itself is written exactly this way.
             out["children"] = self.item_node.describe(
-                locale=locale, include_localized=include_localized
+                locale=locale,
+                translator=translator,
+                include_localized=include_localized,
+                redact_secrets=redact_secrets,
             )
         if self.option_nodes:
             out["children_options"] = [
-                option.describe(locale=locale, include_localized=include_localized)
+                option.describe(
+                    locale=locale,
+                    translator=translator,
+                    include_localized=include_localized,
+                    redact_secrets=redact_secrets,
+                )
                 for option in self.option_nodes
             ]
         if self.additional_children is not None:
             out["additional_children"] = self.additional_children.describe(
-                locale=locale, include_localized=include_localized
+                locale=locale,
+                translator=translator,
+                include_localized=include_localized,
+                redact_secrets=redact_secrets,
             )
-        if self.key_pattern:
+        if self.key_pattern and not (redact_secrets and self.secret):
             out["key_pattern"] = self.key_pattern
-        if self.key_enum:
+        if self.key_enum and not (redact_secrets and self.secret):
             out["key_enum"] = list(self.key_enum)
-        if self.ui:
+        if self.ui and not (redact_secrets and self.secret):
             out["ui"] = dict(self.ui)
-        if self.helper:
+        if self.helper and not (redact_secrets and self.secret):
             out["helper"] = dict(self.helper)
-        if self.hooks:
+        if self.hooks and not (redact_secrets and self.secret):
             out["hooks"] = {
                 event: [dict(binding) for binding in bindings]
                 for event, bindings in self.hooks.items()
             }
-        if self.validators:
+        if self.validators and not (redact_secrets and self.secret):
             out["validators"] = list(self.validators)
         return out
 
@@ -384,7 +467,7 @@ class CompiledDescriptor:
     config_version: str | None = None
     default_language: str | None = None
 
-    def to_authorized_dict(self) -> dict[str, Any]:
+    def to_authorized_dict(self, *, can_read_secret: bool = True) -> dict[str, Any]:
         """Authorized export; localized text is flattened for legacy readers."""
         return {
             "descriptor_version": DESCRIPTOR_VERSION,
@@ -392,7 +475,7 @@ class CompiledDescriptor:
             "config_version": self.config_version,
             "default_language": self.default_language,
             "revision": self.revision,
-            "root": self.root.describe(),
+            "root": self.root.describe(redact_secrets=not can_read_secret),
         }
 
 
@@ -573,6 +656,17 @@ def _check_localized_text(
                 Issue("INVALID_LOCALIZED_TEXT", "error", f"{field_path}/{unknown}",
                       "Unknown localized text property")
             )
+    if "key" in value and (
+        not isinstance(value["key"], str) or not value["key"].strip()
+    ):
+        issues.append(
+            Issue(
+                "INVALID_LOCALIZED_TEXT",
+                "error",
+                f"{field_path}/key",
+                "localized text key must be a nonempty string",
+            )
+        )
     text = value.get("text")
     if not isinstance(text, dict) or not text:
         issues.append(
@@ -1406,11 +1500,38 @@ def compile_descriptor(
         raw=data,
         root=root,
         source=source,
-        revision=revision_of(source),
+        revision=_composition_revision(source, typedef_list, fragment_list),
         project=data.get("project"),
         config_version=data.get("config_version"),
         default_language=default_language,
     )
+
+
+def _composition_revision(
+    source: str,
+    typedef_sources: list[str],
+    fragments: list[DescriptorFragment],
+) -> str:
+    """Hash the ordered composition; retain the legacy single-source token."""
+    if not typedef_sources and not fragments:
+        return revision_of(source)
+    digest = hashlib.sha256()
+
+    def add(kind: str, value: str) -> None:
+        kind_bytes = kind.encode("utf-8")
+        value_bytes = value.encode("utf-8")
+        digest.update(len(kind_bytes).to_bytes(8, "big"))
+        digest.update(kind_bytes)
+        digest.update(len(value_bytes).to_bytes(8, "big"))
+        digest.update(value_bytes)
+
+    add("descriptor", source)
+    for index, extra in enumerate(typedef_sources):
+        add(f"typedef:{index}", extra)
+    for index, fragment in enumerate(fragments):
+        add(f"fragment:{index}:mount", fragment.mount)
+        add(f"fragment:{index}:source", fragment.source)
+    return "sha256:" + digest.hexdigest()[:32]
 
 
 def _dump(data: dict[str, Any]) -> str:
@@ -1564,7 +1685,7 @@ def node_at(descriptor: "CompiledDescriptor | Node", pointer: str) -> Node | Non
                     return None
                 if node.key_enum and token not in node.key_enum:
                     return None
-                if node.key_pattern and not re.match(node.key_pattern, token):
+                if node.key_pattern and not re.fullmatch(node.key_pattern, token):
                     return None
                 child = node.additional_children
             node = child

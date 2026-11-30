@@ -214,7 +214,13 @@ def _handle_api(
         document = _one(query, "document")
         path = _one(query, "path") or ""
         view = _one(query, "view") or "source"
-        result = service.get(document, path, view=view, principal=principal)
+        result = service.get(
+            document,
+            path,
+            view=view,
+            principal=principal,
+            locale=_one(query, "locale"),
+        )
         return _json(start_response, 200, result.to_dict())
 
     if method == "GET" and route == "/tree":
@@ -266,6 +272,21 @@ def _handle_api(
             raise BadRequest("'source' must be a string")
         result = service.validate_document(_one(payload, "document"), source, principal=principal)
         return _json(start_response, 200, result.to_dict())
+
+    if method == "POST" and route == "/document/create":
+        payload = _body(request, service)
+        source = payload.get("source")
+        if not isinstance(source, str):
+            raise BadRequest("'source' must be a string")
+        result = service.create(
+            _one(payload, "document"),
+            source,
+            expected_descriptor_revision=payload.get(
+                "expected_descriptor_revision"
+            ),
+            principal=principal,
+        )
+        return _json(start_response, 201, result.to_dict())
 
     if method == "POST" and route == "/value":
         payload = _body(request, service)
@@ -323,10 +344,21 @@ def _handle_api(
         prefer = payload.get("prefer", "base")
         if prefer not in PREFERENCES:
             raise BadRequest(f"'prefer' must be one of {list(PREFERENCES)}, got {prefer!r}")
+        array_mode = payload.get("array_mode", "replace")
         return _json(
             start_response,
             200,
-            {"ok": True, "prefer": prefer, "merged": merge(payload["base"], payload["update"], prefer=prefer)},
+            {
+                "ok": True,
+                "prefer": prefer,
+                "array_mode": array_mode,
+                "merged": merge(
+                    payload["base"],
+                    payload["update"],
+                    prefer=prefer,
+                    array_mode=array_mode,
+                ),
+            },
         )
 
     raise AisetError("Unknown route", code="NOT_FOUND")

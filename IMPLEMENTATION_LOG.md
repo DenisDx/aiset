@@ -798,6 +798,30 @@ holds the reproductions and stays the record of what was asked for.
     fields. R3 is enforced where the descriptor is validated, so an invalid
     localized field can never reach a compiled descriptor; no document-level
     doctor check was added.
+
+- 2026-11-30. Implemented `proposal_1.md`.
+  - `jsonsrc`: one separator/trivia rule for objects and arrays, positioned
+    missing-comma errors, recursive comment reconciliation and CRLF-safe
+    reconstruction of nested object replacements.
+  - `store` / `service`: commit-aware, revision-checked recovery and rollback;
+    conflict-copy preservation without backup rotation; invalid-UTF-8 handling;
+    explicit LKG independent of the primary; exclusive validated document
+    creation.
+  - `service` / `tree` / `descriptor`: before/after candidate authorization,
+    consistent authorized reads and subscriptions, honest capability flags,
+    composition-aware descriptor revisions, and stable localized keys with
+    RFC 4647 locale fallback.
+  - `Config`: editable base and mounted derived view remain distinct across
+    `load` / `reload` / `update`; bound saves require an explicit pointer/value.
+  - `resolver`: balanced nested references, complete malformed-reference skip,
+    multi-name provenance, single-pass environment values, fullmatch key
+    governance and declaration-order union conversion probes.
+  - `validator`: indexed structural `unique_items` validation.
+  - `merge`: `both` / `object` array modes and the separate
+    descriptor-aware `merge_import` pass. `MergeError` remains catchable as
+    `ValueError` and carries the transport `BAD_REQUEST` code.
+  - Public and internal contracts updated in `SPEC_.md`, `SPEC_service.md`,
+    `README.md`, `ARCHITECTURE.md`, `AGENT_INTEGRATION.md` and `TEST.md`.
   - Licence holder: `LICENSE` names DenisDx.
   - Tests added across `test_jsonsrc.py`, `test_descriptor.py`,
     `test_tree_and_operations.py`, `test_http.py`, and `test_app.py`.

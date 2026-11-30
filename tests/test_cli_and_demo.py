@@ -10,8 +10,9 @@ import pytest
 
 from aiset.cli import main
 from aiset.config_obj import Config, Origin, place_mount, resolve_mount, split_mount
-from aiset.errors import DescriptorError
-from aiset.merge import merge
+from aiset.errors import AisetError, BadRequest, DescriptorError
+from aiset.merge import merge, merge_import
+from aiset.service import Principal
 from tests.conftest import DEMO_CONFIG, DEMO_DESCRIPTOR
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,8 +45,10 @@ def test_update_priority_is_the_former_behaviour():
 
 
 def test_merge_rejects_an_unknown_preference():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as error:
         merge({}, {}, prefer="whatever")
+    assert isinstance(error.value, AisetError)
+    assert error.value.code == "BAD_REQUEST"
 
 
 def test_merge_keeps_base_only_and_adds_update_only():
@@ -66,6 +69,101 @@ def test_merge_does_not_mutate_inputs():
 def test_merge_chains_over_one_base():
     assert merge(merge({"a": 1}, {"a": 2}, prefer="update"), {"a": 3}, prefer="update") == {"a": 3}
     assert merge(merge({"a": 1}, {"a": 2}), {"a": 3}) == {"a": 1}
+
+
+def test_array_modes_preserve_stable_base_first_union_order():
+    base = [{"a": 1, "nested": [1, 2]}, 2, "base-only", "${A}"]
+    update = [
+        {"nested": [2.0, 1.0], "a": "1"},
+        3,
+        "2",
+        "${A}",
+        "${B}",
+    ]
+    assert merge(base, update, array_mode="replace", prefer="update") == update
+    assert merge(base, update, array_mode="both") == [
+        {"a": 1, "nested": [1, 2]},
+        2,
+        "base-only",
+        "${A}",
+        3,
+        "${B}",
+    ]
+    assert merge(base, update, array_mode="both", prefer="update") == [
+        {"nested": [2.0, 1.0], "a": "1"},
+        "2",
+        "base-only",
+        "${A}",
+        3,
+        "${B}",
+    ]
+
+
+def test_object_array_mode_keeps_objects_and_update_non_objects_only():
+    base = [{"id": 1}, "old", 4]
+    update = [{"id": "1"}, "new", 5]
+    assert merge(base, update, array_mode="object", prefer="base") == [
+        {"id": 1},
+        "new",
+        5,
+    ]
+    assert merge(base, update, array_mode="object", prefer="update") == [
+        {"id": "1"},
+        "new",
+        5,
+    ]
+
+
+def test_array_identity_is_canonical_but_keeps_string_float_distinct():
+    values = [True, 1, 1.0, "1", "1.0", None, 0, False, "0"]
+    assert merge(values, [], array_mode="both") == [True, "1.0", None, 0]
+    with pytest.raises(ValueError):
+        merge([], [], array_mode="unknown")
+
+
+def test_secret_preserving_import_is_separate_from_pure_merge():
+    from aiset.descriptor import compile_descriptor
+
+    root = compile_descriptor(
+        """{descriptor_version:"1.0",root:{type:"object",children:{
+          public:{type:"string"},
+          token:{type:"string",secret:true},
+          nested:{type:"object",children:{secret:{type:"string",secret:true},value:{type:"int"}}}
+        }}}"""
+    ).root
+    loaded = {
+        "public": "loaded",
+        "token": "imported",
+        "nested": {"secret": "imported-secret", "value": 2},
+    }
+    existing = {
+        "public": "existing",
+        "token": "local",
+        "nested": {"secret": "local-secret", "value": 1},
+    }
+
+    result = merge_import(loaded, existing, root)
+    assert result.value == {
+        "public": "loaded",
+        "token": "local",
+        "nested": {"secret": "local-secret", "value": 2},
+    }
+    assert result.provenance["/token"] == {"kind": "existing"}
+    assert result.provenance["/public"] == {"kind": "loaded"}
+
+    unauthorized = merge_import(
+        {"token": "import-only", "new_public": 1},
+        {"new_public": 2},
+        root,
+    )
+    assert "token" not in unauthorized.value
+    authorized = merge_import(
+        {"token": "import-only"},
+        {},
+        root,
+        can_import_secret=True,
+    )
+    assert authorized.value["token"] == "import-only"
 
 
 def test_merge_returns_a_new_value_in_both_modes():
@@ -164,6 +262,44 @@ def test_config_reload(tmp_path):
     config.reload()
     assert config.revision != revision
     assert config.data == {"version": "1.0"}
+
+
+def test_mounted_config_reload_keeps_the_derived_view(tmp_path):
+    path = tmp_path / "config.json5"
+    path.write_text("{a:1}\n", encoding="utf-8")
+    config = Config.load(path, mount="plugin")
+
+    assert config.data == {"plugin": {"a": 1}}
+    assert config.editable_data == {"a": 1}
+    assert config.reload().data == {"plugin": {"a": 1}}
+
+
+def test_bound_config_update_and_explicit_save_keep_file_as_editable_base(tmp_path):
+    path = tmp_path / "config.json5"
+    path.write_text("{a:1}\n", encoding="utf-8")
+    descriptor = tmp_path / "descriptor.json5"
+    descriptor.write_text(
+        '{descriptor_version:"1.0",root:{type:"object",children:{a:{type:"int"}}}}',
+        encoding="utf-8",
+    )
+    config = Config.load(
+        path,
+        mount="plugin",
+        descriptor_path=descriptor,
+        principal=Principal.demo(),
+    )
+    updated = config.update({"plugin": {"a": 9}, "host_only": True})
+    assert updated.service is config.service
+    with pytest.raises(BadRequest, match="never reserialized"):
+        updated.save()
+
+    result = updated.save(pointer="/a", value_text="2")
+
+    assert result.stored
+    assert path.read_text(encoding="utf-8") == "{a:2}\n"
+    assert updated.editable_data == {"a": 2}
+    assert updated.data == {"plugin": {"a": 2}}
+    assert "host_only" not in path.read_text(encoding="utf-8")
 
 
 # -- CLI -------------------------------------------------------------------

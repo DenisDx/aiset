@@ -11,17 +11,17 @@
 
 | File | Covers |
 |---|---|
-| `tests/test_jsonsrc.py` | Source preservation: the SPEC 7.1 comment-ownership fixture, mixed types, single quotes, trailing commas, CRLF, BOM, missing final newline, Unicode, escaped keys, scalar/array/object edits, comment-conflict rejection, duplicate keys, template tokens. |
-| `tests/test_descriptor.py` | Envelope and grammar rules, `id` overrides, duplicate fields, mutual exclusions, `key_pattern`/`key_enum`, hooks/helper shapes, invalid defaults, unknown-property reporting (default and strict), templates, fragment composition and conflicts, inheritance, authorized export. |
-| `tests/test_resolver.py` | Precedence order, POSIX `:-`, single pass, conversions and their failures, no structural injection, defaults versus absent values, provenance. |
-| `tests/test_validator.py` | Exact type rules (`bool` is not `int`), numeric range and bounds, string length and patterns, array constraints, unions, required/nullable, dynamic keys, operational limits. |
-| `tests/test_store.py` | Revisions, sidecar lock and timeout, atomic replacement, three write attempts with commit-state reporting, backup chain and once-per-session rotation, rollback, conflicted copies and retention, size limits, symlink policy, BOM/CRLF round trip. |
-| `tests/test_service.py` | Load/read/write pipeline, absent versus null versus default, source fragments with comments, permissions and secrets, read-only, revisions and conflicts, composite edits, changed paths, hooks refusal, callbacks (sync/async/timeout), subscriptions, descriptor views, LKG fallback and explicit LKG, external edits, rollback, restart persistence. |
-| `tests/test_http.py` | Route parity with Python, envelopes, status mapping (400/403/404/409/413/422/428/500), merge route, static frontend and assets, sanitized internal errors. |
-| `tests/test_tree_and_operations.py` | Tree snapshots (permissions, secrets, origins, capabilities), source-preserving append/remove/move, atomic batches and all-or-nothing rejection, HTTP parity. |
+| `tests/test_jsonsrc.py` | Source preservation and parser grammar: nested comment ownership, separator trivia, missing commas, mixed types, CRLF, BOM, scalar/array/object edits, duplicate keys and template tokens. |
+| `tests/test_descriptor.py` | Envelope/grammar, localized keys and locale profile, typedef/fragment revision composition, authorization, inheritance and conflict handling. |
+| `tests/test_resolver.py` | POSIX `:-`, compound/malformed nested references, conversion order, no structural injection, governed keys, defaults and contributor provenance. |
+| `tests/test_validator.py` | Exact types, constraints, unions, required/dynamic keys and indexed structural `unique_items`. |
+| `tests/test_store.py` | Revisions, sidecar lock, atomic writes/create, commit reports, backup order, recovery/rollback faulting, conflict copies and UTF-8 durability. |
+| `tests/test_service.py` | Authorized read projections, mutation diff policy, create, recovery/LKG, subscriptions, callbacks, revisions and rollback. |
+| `tests/test_http.py` | Route parity, status mapping, conditional create, merge modes, static frontend/assets and sanitized internal errors. |
+| `tests/test_tree_and_operations.py` | Tree permissions/capabilities/locales, actual-candidate operations, dynamic/escaped keys, atomic all-or-nothing batches and union shapes. |
 | `tests/test_ui_assets.py` | Shipped assets: node syntax check, a headless smoke test of the public tree API with a DOM stub, Python-side fragment helpers, packaging. |
 | `demo2/tests/test_app.py` | Host startup, `.env` handling, launcher seeding without overwrite, host routes, lifecycle buttons, live bind-failure, and the assistant against a local fake provider (tool loop, staging, timeouts, malformed responses, secret exclusion). |
-| `tests/test_cli_and_demo.py` | Merge contract, Config object and mount grammar, `aiset validate-descriptor` exit codes and formats, demo seeding, overrides, non-writable state, bind failure, and an end-to-end run of the real UI and API on an ephemeral port. |
+| `tests/test_cli_and_demo.py` | Merge/import contracts, bound mounted Config lifecycle, CLI validation, demo seeding and end-to-end UI/API. |
 
 ## Descriptor diagnostics
 

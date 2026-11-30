@@ -1,6 +1,9 @@
 # Outstanding Python aiset audit findings
 
-Status: draft
+Status: completed
+Approval: User approved all scope on 2026-11-30, including the proposed decisions
+for union conversion order, conditional creation, a dual `ValueError`/transport
+merge error, the RFC 5646 locale profile, and library-only F4 implementation.
 
 ## Scope and requirements
 
@@ -15,9 +18,26 @@ required to start the correctness work.
 
 ## Implementation plan and acceptance
 
+### Execution plan
+
+- [x] P1. Lock parser/source fidelity: recursively preserve comments, enforce
+  separators consistently, and cover JSON5 trivia/CRLF round trips.
+- [x] P2. Make recovery and rollback atomic, revision-aware and commit-aware;
+  retain rejected bytes without rotating them and tolerate undecodable backups.
+- [x] P3. Unify mutation authorization, authorized read projection, composed
+  descriptor revisions, Config binding lifecycle and linear unique-item checks.
+- [x] P4. Unify governed-key/default handling and compound template resolution;
+  implement the approved union conversion order.
+- [x] P5. Implement conditional creation and dual-compatible merge errors.
+- [x] P6. Implement the approved locale profile and stable localized keys.
+- [x] P7. Implement F4 array modes and a separate descriptor-aware, secret-safe
+  import pass without modifying host applications.
+- [x] P8. Run the project gate, update public/architecture/test documentation,
+  approved specification overlays and the implementation record.
+
 ### 1. Prevent loss of source and recovery data (highest priority)
 
-- [ ] **Nested edits and JSON5 separators** — [jsonsrc.py](src/aiset/jsonsrc.py).
+- [x] **Nested edits and JSON5 separators** — [jsonsrc.py](src/aiset/jsonsrc.py).
   Two distinct defects: replacing `/o` in `{o:{p:{a:1, /* keep */ b:2}}}` with
   `{p:{a:3,b:2}}` silently drops `/* keep */`; the result is still parseable.
   `_chunk_with_old_comments` reconstructs the immediate member, not the
@@ -29,7 +49,7 @@ required to start the correctness work.
   as positioned errors, legal trivia on both sides of delimiters, and edit
   round trips with inline, multiline and CRLF source. Document the consequence
   for previously accepted files with missing separators.
-- [ ] **Recovery and rollback (A43, A44)** — [service.py](src/aiset/service.py)
+- [x] **Recovery and rollback (A43, A44)** — [service.py](src/aiset/service.py)
   `_load_state`, `_newest_valid_backup`, `_preserve_rejected`;
   [store.py](src/aiset/store.py) `restore_backup`. Recovery uses a normal write
   that can rotate the rejected bytes into `.back`. Rollback consumes the backup
@@ -47,7 +67,7 @@ required to start the correctness work.
 
 ### 2. Make service operations, snapshots and revisions agree
 
-- [ ] **One edit policy (A38, A48–A50)** — [service.py](src/aiset/service.py)
+- [x] **One edit policy (A38, A48–A50)** — [service.py](src/aiset/service.py)
   `_prepare`, `_apply_to_candidate`, `_check_operation`; [tree.py](src/aiset/tree.py)
   `_capabilities`. Single writes, batches and UI flags currently make separate
   decisions. Use the actual before/after candidate and decoded pointer tokens;
@@ -61,7 +81,7 @@ required to start the correctness work.
   fully populated closed object or union must not offer an impossible add, a
   fixed array container is not a removable item, and an absent read-only field
   differs from an already initialized one. Preserve supported union-shape edits.
-- [ ] **One authorized read projection (A40, A41, A47)** —
+- [x] **One authorized read projection (A40, A41, A47)** —
   [service.py](src/aiset/service.py), [descriptor.py](src/aiset/descriptor.py),
   [tree.py](src/aiset/tree.py). Apply the same principal-aware decision to
   `load`/LKG, existing and absent/defaulted `get`, authorized descriptor and
@@ -71,14 +91,14 @@ required to start the correctness work.
   delivered path list, including mixed or ancestor subscriptions. Check that
   permitted siblings and trusted host callbacks still work. Do not duplicate
   the historical [improvement proposal](proposal_improvement8.md).
-- [ ] **Revision of a composed descriptor** — `compile_descriptor` in
+- [x] **Revision of a composed descriptor** — `compile_descriptor` in
   [descriptor.py](src/aiset/descriptor.py) hashes only the main source.
   Changing a mounted fragment's field from `int` to `string` produced a
   different compiled tree with the same revision. Include ordered typedef
   sources, fragment contents and mount locations in an unambiguous digest;
   retain the single-source token when no extras exist. Check determinism and
   rejection of a write staged against the previous composition.
-- [ ] **Mounted/bound `Config` lifecycle** — [config_obj.py](src/aiset/config_obj.py).
+- [x] **Mounted/bound `Config` lifecycle** — [config_obj.py](src/aiset/config_obj.py).
   `Config.load(..., mount="plugin")` returns a mounted view; `reload()` on
   unchanged bytes returns the unmounted source. `update()` also constructs a
   new object without the original service binding, and `save()`'s default root
@@ -86,7 +106,7 @@ required to start the correctness work.
   lifecycle against service spec §15 before changing persistence. Test an
   unchanged mounted reload and a bound load/update/save or explicit read-only
   refusal; never write a merged layer back as a reserialized document.
-- [ ] **Large-array validation** — `_validate_array` in
+- [x] **Large-array validation** — `_validate_array` in
   [validator.py](src/aiset/validator.py) compares every element with a
   newly sliced suffix for `unique_items`. A valid list of distinct values is
   the worst case, well below the advertised 100,000-item limit. Replace the
@@ -97,14 +117,14 @@ required to start the correctness work.
 
 ### 3. Resolve templates and defaults consistently
 
-- [ ] **Compound and malformed references (A22, A23)** —
+- [x] **Compound and malformed references (A22, A23)** —
   `Resolver.resolve_text` in [resolver.py](src/aiset/resolver.py). Record every
   contributing name and the highest-precedence source, never values; keep the
   single-variable response compatible. Skip a whole nested reference instead
   of partially substituting it. Test repeated/adjacent names from different
   layers, `${A:-${B}}` with `A` set and unset, and a valid reference following
   it. Environment-supplied text must not be rescanned.
-- [ ] **Governed keys and union selection (A25, A26)** —
+- [x] **Governed keys and union selection (A25, A26)** —
   [descriptor.py](src/aiset/descriptor.py), [resolver.py](src/aiset/resolver.py),
   [validator.py](src/aiset/validator.py). Unify fixed/dynamic key selection,
   including `key_enum` and the meaning of `key_pattern` (`match` vs `search`
@@ -119,19 +139,19 @@ required to start the correctness work.
 
 ### 4. Explicit API and interoperability decisions
 
-- [ ] **Conditional creation (A45)** — [httpd.py](src/aiset/httpd.py),
+- [x] **Conditional creation (A45)** — [httpd.py](src/aiset/httpd.py),
   [store.py](src/aiset/store.py). Distinguish an absent registered document
   (404) from unreadable storage (500/503) and invalid existing bytes. Propose a
   permissioned, validated create-if-absent operation with an atomic
   precondition; do not reinterpret a missing write revision. Two simultaneous
   creates must yield one success and one conflict, and no existing bytes may
   be replaced. Until approved, seed out of band, not on a generic load error.
-- [ ] **Python merge exception (A37)** — [merge.py](src/aiset/merge.py).
+- [x] **Python merge exception (A37)** — [merge.py](src/aiset/merge.py).
   Service spec §14 explicitly promises `ValueError` to Python callers; HTTP
   already uses `BAD_REQUEST`. Decide on a compatible exception catchable both
   ways, or approve a breaking change. Test Python `merge`, `Config.update`
   and HTTP before changing the contract.
-- [ ] **Locale negotiation and stable translation keys (F2, F3)** —
+- [x] **Locale negotiation and stable translation keys (F2, F3)** —
   [descriptor.py](src/aiset/descriptor.py), [tree editor](src/aiset/assets/aiset-tree.js).
   Replace permissive subtag matching and exact-only lookup with a documented
   RFC 5646 profile and RFC 4647 truncation; settle reserved four-letter
@@ -144,7 +164,7 @@ required to start the correctness work.
   and default-string legacy exports, reject other wrapper keys, never
   translate comments. Confirm host override precedence for Python and test
   both `title` and `description`.
-- [ ] **Array merge and import (F4)** — [merge.py](src/aiset/merge.py) and the
+- [x] **Array merge and import (F4)** — [merge.py](src/aiset/merge.py) and the
   host import boundary. Keep `array_mode="replace"` and
   `preserve_local_secrets=false` as defaults. Propose `both` (stable base-first
   union, update-only entries appended, `prefer` chooses the duplicate's
@@ -166,3 +186,12 @@ Run [the project gate](test.sh); check persisted bytes and service results for
 write/recovery changes. For wire/grammar changes, agree on fixtures with the
 Flutter implementation before updating either compatibility baseline. This
 proposal does not claim that cross-implementation verification has been run.
+
+## Verification result
+
+- `./test.sh`: 588 tests passed; all descriptor diagnostics passed; tracked
+  examples remained unchanged.
+- `pyflakes src tests demo2` and `git diff --check` passed.
+- Host applications were not modified.
+- Cross-implementation Flutter fixture verification was not run; approved
+  grammar/API fixtures are implemented and covered on the Python side.

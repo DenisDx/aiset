@@ -306,7 +306,9 @@ def _validate_object(
                 issues.append(
                     ValueIssue(child_path, "key_enum", f"Key {key!r} is not in key_enum")
                 )
-            if node.key_pattern and not _regex_ok(node.key_pattern, key, context):
+            if node.key_pattern and not _regex_ok(
+                node.key_pattern, key, context, fullmatch=True
+            ):
                 issues.append(
                     ValueIssue(child_path, "key_pattern", f"Key {key!r} does not match key_pattern")
                 )
@@ -334,10 +336,15 @@ def _validate_array(
     if node.max_items is not None and len(value) > node.max_items:
         issues.append(ValueIssue(path, "max_items", f"Must contain at most {node.max_items} items"))
     if node.unique_items:
+        seen: dict[Any, int] = {}
         for index, item in enumerate(value):
-            if any(_same(item, other) for other in value[index + 1 :]):
-                issues.append(ValueIssue(f"{path}/{index}", "unique_items", "Items must be unique"))
+            key = _structural_key(item)
+            if key in seen:
+                issues.append(
+                    ValueIssue(f"{path}/{seen[key]}", "unique_items", "Items must be unique")
+                )
                 break
+            seen[key] = index
     for index, item in enumerate(value):
         item_path = f"{path}/{index}"
         if node.option_nodes is not None:
@@ -377,6 +384,28 @@ def _validate_string(
     return issues
 
 
+def _structural_key(value: Any) -> Any:
+    """Hashable structural identity used only for `unique_items` validation."""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    if isinstance(value, str):
+        return ("string", value)
+    if value is None:
+        return ("null",)
+    if isinstance(value, list):
+        return ("array", tuple(_structural_key(item) for item in value))
+    if isinstance(value, dict):
+        return (
+            "object",
+            tuple(sorted((str(key), _structural_key(item)) for key, item in value.items())),
+        )
+    if isinstance(value, TemplateRef):
+        return ("template", value.name, value.default)
+    return (type(value).__name__, repr(value))
+
+
 def _portable_pattern(pattern: str) -> bool:
     if len(pattern) > 512:
         return False
@@ -394,24 +423,45 @@ def _compile(pattern: str) -> re.Pattern[str] | None:
     return compiled
 
 
-def _regex_ok(pattern: str, subject: str, context: ValidationContext) -> bool:
-    outcome = _match_with_timeout(pattern, subject, context.limits.regex_timeout_ms)
+def _regex_ok(
+    pattern: str,
+    subject: str,
+    context: ValidationContext,
+    *,
+    fullmatch: bool = False,
+) -> bool:
+    outcome = _match_with_timeout(
+        pattern,
+        subject,
+        context.limits.regex_timeout_ms,
+        fullmatch=fullmatch,
+    )
     return outcome is not False
 
 
-def _match_with_timeout(pattern: str, subject: str, timeout_ms: int) -> bool | None:
+def _match_with_timeout(
+    pattern: str, subject: str, timeout_ms: int, *, fullmatch: bool = False
+) -> bool | None:
     """Match with a bounded evaluation; None marks an undetermined outcome."""
     compiled = _compile(pattern)
     if compiled is None:
         return False
     if len(subject) <= 4096:
-        return compiled.search(subject) is not None
+        return (
+            compiled.fullmatch(subject) is not None
+            if fullmatch
+            else compiled.search(subject) is not None
+        )
     result: list[bool | None] = []
     done = threading.Event()
 
     def worker() -> None:
         try:
-            result.append(compiled.search(subject) is not None)
+            result.append(
+                compiled.fullmatch(subject) is not None
+                if fullmatch
+                else compiled.search(subject) is not None
+            )
         except Exception:  # pragma: no cover - defensive
             result.append(None)
         finally:

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .descriptor import compile_descriptor
-from .errors import DescriptorError, NotFound
+from .errors import BadRequest, DescriptorError, NotFound
 from .jsonsrc import Document, TemplateRef
 from .merge import merge
 from .service import ChangeEvent, Principal, Service, SetResult, Subscription
@@ -139,6 +139,19 @@ def place_mount(data: dict[str, Any], mount: str | None, value: Any) -> dict[str
     return result
 
 
+def _mounted_view(value: dict[str, Any], mount: str | None) -> dict[str, Any]:
+    """Build a derived mount view without changing the editable base."""
+    if not mount:
+        return copy.deepcopy(value)
+    segments = split_mount(mount)
+    if any(segment.startswith("[") and segment.endswith("]") for segment in segments):
+        raise DescriptorError("A standalone Config mount cannot start with an identity selector")
+    result: Any = copy.deepcopy(value)
+    for segment in reversed(segments):
+        result = {segment: result}
+    return result
+
+
 class Config:
     """Host-facing configuration object."""
 
@@ -150,13 +163,17 @@ class Config:
         store: Store,
         service: Service | None = None,
         descriptor_revision: str = "",
+        principal: Principal | None = None,
+        editable_data: dict[str, Any] | None = None,
     ) -> None:
-        self.data = data
+        self.editable_data = copy.deepcopy(editable_data if editable_data is not None else data)
+        self.data = copy.deepcopy(data)
         self.origin = origin
         self.store = store
         self.service = service
         self.descriptor_revision = descriptor_revision
-        self.revision = revision_of_bytes(_bytes(data))
+        self.principal = principal
+        self.revision = revision_of_bytes(_bytes(self.editable_data))
         self.metadata: dict[str, Any] = {"origin": origin.to_dict(), "subscriptions": []}
 
     @classmethod
@@ -169,6 +186,7 @@ class Config:
         descriptor_path: str | Path | None = None,
         settings: Settings | None = None,
         principal: Principal | None = None,
+        service: Service | None = None,
     ) -> "Config":
         """Load a JSON5/template file into a Config, optionally mounted in a base."""
         settings = settings or Settings()
@@ -178,42 +196,80 @@ class Config:
         value = parsed.stored_value(parsed.root)
         if not isinstance(value, dict):
             raise DescriptorError("A Config must be an object document")
+        bound_service = service
+        descriptor_revision = ""
         if descriptor_path:
-            compile_descriptor(
-                Path(descriptor_path).read_text(encoding="utf-8"),
+            descriptor_source = Path(descriptor_path).read_text(encoding="utf-8")
+            compiled = compile_descriptor(
+                descriptor_source,
                 typedef_sources=typedef_sources,
                 strict=True,
+            )
+            descriptor_revision = compiled.revision
+            if bound_service is None:
+                bound_service = Service(settings)
+            bound_service.register(
+                "config",
+                path,
+                descriptor_source,
+                typedef_sources=typedef_sources,
             )
         origin = Origin(
             file=str(path),
             loaded_at=datetime.now(timezone.utc).isoformat(),
             mount=mount,
         )
-        config = cls(value, origin=origin, store=store)
+        config = cls(
+            _mounted_view(value, mount),
+            origin=origin,
+            store=store,
+            service=bound_service,
+            descriptor_revision=descriptor_revision,
+            principal=principal,
+            editable_data=value,
+        )
         config.revision = revision
-        if mount:
-            config.data = place_mount(value, mount, value)
         return config
 
-    def update(self, other: "Config | dict[str, Any]", *, prefer: str = "base") -> "Config":
+    def update(
+        self,
+        other: "Config | dict[str, Any]",
+        *,
+        prefer: str = "base",
+        array_mode: str = "replace",
+    ) -> "Config":
         """Merge another Config or mapping onto this one; the base is unchanged.
 
         `prefer` follows `aiset.merge`: the default keeps this Config on every
         conflict, `"update"` restores the historical override semantics.
         """
         update = other.data if isinstance(other, Config) else other
-        merged = merge(self.data, update, prefer=prefer)
+        merged = merge(self.data, update, prefer=prefer, array_mode=array_mode)
         origin = Origin(
             file=f"{self.origin.file}+update",
             loaded_at=datetime.now(timezone.utc).isoformat(),
             mount=self.origin.mount,
         )
-        return Config(merged, origin=origin, store=self.store, descriptor_revision=self.descriptor_revision)
+        updated = Config(
+            merged,
+            origin=origin,
+            store=self.store,
+            service=self.service,
+            descriptor_revision=self.descriptor_revision,
+            principal=self.principal,
+            editable_data=self.editable_data,
+        )
+        updated.revision = self.revision
+        return updated
 
     def reload(self) -> "Config":
         data, _, text = self.store.read()
         parsed = Document(text, origin=self.store.path.name)
-        self.data = parsed.stored_value(parsed.root)
+        value = parsed.stored_value(parsed.root)
+        if not isinstance(value, dict):
+            raise DescriptorError("A Config must be an object document")
+        self.editable_data = value
+        self.data = _mounted_view(value, self.origin.mount)
         self.revision = revision_of_bytes(data)
         return self
 
@@ -229,14 +285,23 @@ class Config:
         """Persist through the service pipeline; without a service this is a raw write."""
         if self.service is None:
             raise NotFound("This Config is not bound to a service")
-        return self.service.set(
+        if value_text is None:
+            raise BadRequest(
+                "save requires an explicit pointer and value_text; Config views "
+                "are never reserialized as document roots"
+            )
+        result = self.service.set(
             self.store.document_id,
             pointer,
-            value_text if value_text is not None else _dump(self.data),
-            expected_revision=expected_revision,
-            expected_descriptor_revision=expected_descriptor_revision,
-            principal=principal or Principal.demo(),
+            value_text,
+            expected_revision=expected_revision or self.revision,
+            expected_descriptor_revision=(
+                expected_descriptor_revision or self.descriptor_revision
+            ),
+            principal=principal or self.principal or Principal.demo(),
         )
+        self.reload()
+        return result
 
     def subscribe(
         self, paths: Sequence[str], callback: Callable[[ChangeEvent], Any], *, principal: Principal

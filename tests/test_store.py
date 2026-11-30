@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
 
-from aiset.errors import LockTimeout, PayloadTooLarge, StorageError
-from aiset.store import Settings, Store, decode, encode, revision_of_bytes
+from aiset.errors import LockTimeout, NotFound, PayloadTooLarge, RevisionConflict, StorageError
+from aiset.store import CommitReport, Settings, Store, decode, encode, revision_of_bytes
 
 
 def make_store(tmp_path: Path, text: str = "{ a: 1 }\n", **settings_kwargs) -> Store:
@@ -60,6 +61,38 @@ def test_expected_revision_does_not_recreate_a_deleted_file(tmp_path):
     with pytest.raises(StorageError):
         store.write(b"{a:2}", expected_revision=revision)
     assert not store.path.exists()
+
+
+def test_create_if_absent_has_an_exclusive_precondition(tmp_path):
+    target = tmp_path / "new.json5"
+    store = Store("new", target, Settings())
+    outcomes: list[CommitReport | RevisionConflict] = []
+
+    def create(value: int) -> None:
+        try:
+            outcomes.append(
+                store.create_if_absent(
+                    f"{{a:{value}}}".encode(), validator=lambda data: None
+                )
+            )
+        except RevisionConflict as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=create, args=(value,)) for value in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(isinstance(item, CommitReport) for item in outcomes) == 1
+    assert sum(isinstance(item, RevisionConflict) for item in outcomes) == 1
+    assert target.exists()
+
+
+def test_missing_registered_file_is_not_found(tmp_path):
+    store = Store("missing", tmp_path / "missing.json5", Settings())
+    with pytest.raises(NotFound):
+        store.read()
 
 
 def test_lock_is_exclusive(tmp_path):
@@ -149,6 +182,57 @@ def test_restore_backup_shifts_the_chain(tmp_path):
     assert store.path.read_bytes() == b"{ a: 3 }\n"
     assert store.backup_path(1).read_bytes() == b"{ a: 2 }\n"
     assert not store.backup_path(2).exists()
+
+
+def test_restore_backup_keeps_it_when_commit_fails(tmp_path, monkeypatch):
+    store = make_store(tmp_path, "{ a: 1 }\n")
+    store.backup_path(1).write_bytes(b"{ a: 0 }\n")
+    monkeypatch.setattr(
+        store,
+        "_atomic_write",
+        lambda *args, **kwargs: CommitReport(
+            document="main", committed=False, revision=None, uncertain=True, detail="injected"
+        ),
+    )
+
+    with pytest.raises(StorageError, match="persist"):
+        store.restore_backup(1)
+
+    assert store.backup_path(1).read_bytes() == b"{ a: 0 }\n"
+    assert store.path.read_bytes() == b"{ a: 1 }\n"
+
+
+def test_recovery_preserves_rejected_bytes_without_rotating_backups(tmp_path):
+    store = make_store(tmp_path, "{ a: broken }\n", backup_depth=2)
+    store.backup_path(1).write_bytes(b"{ previous: 1 }\n")
+    rejected = store.read_bytes()
+    replacement = b"{ a: 2 }\n"
+
+    report, conflicted = store.recover(
+        revision_of_bytes(rejected), replacement, validator=lambda data: None
+    )
+
+    assert report.committed
+    assert conflicted.read_bytes() == rejected
+    assert store.path.read_bytes() == replacement
+    assert store.backup_path(1).read_bytes() == b"{ previous: 1 }\n"
+
+
+def test_recovery_refuses_a_concurrent_external_change(tmp_path, monkeypatch):
+    store = make_store(tmp_path, "{ a: broken }\n")
+    rejected = store.read_bytes()
+    real_save = store.save_conflicted
+
+    def mutate_then_preserve(data):
+        store.path.write_bytes(b"{ a: changed-again }\n")
+        return real_save(data)
+
+    monkeypatch.setattr(store, "save_conflicted", mutate_then_preserve)
+
+    with pytest.raises(StorageError, match="changed while"):
+        store.recover(revision_of_bytes(rejected), b"{ a: 2 }\n", validator=lambda data: None)
+
+    assert store.path.read_bytes() == b"{ a: changed-again }\n"
 
 
 def test_file_size_limit_is_checked_before_writing(tmp_path):

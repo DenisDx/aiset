@@ -174,6 +174,101 @@ def test_provenance_reports_the_variable_name_only():
     assert "/with_default" in provenance
 
 
+def test_nested_and_adjacent_references_report_all_contributors():
+    descriptor = compile_descriptor(DESCRIPTOR, strict=True)
+    document = Document('{ templated: "${A:-${B}}${C}" }')
+    provenance = {}
+    value, issues = build_effective(
+        document.stored_value(document.root),
+        descriptor.root,
+        Resolver(overrides={"C": "tail"}, environ={"B": "inner"}, dotenv={}),
+        provenance=provenance,
+    )
+    assert not issues
+    assert value["templated"] == "innertail"
+    assert provenance["/templated"] == {
+        "kind": "environment",
+        "variables": [
+            {"name": "A", "source": "inline_default"},
+            {"name": "B", "source": "env"},
+            {"name": "C", "source": "override"},
+        ],
+        "source": "override",
+    }
+
+
+def test_nested_default_is_not_read_when_outer_value_is_set():
+    effective, _ = resolve(
+        '{ templated: "${A:-${B}}" }',
+        environ={"A": "outer", "B": "inner"},
+    )
+    assert effective["templated"] == "outer"
+
+
+def test_malformed_nested_reference_is_skipped_as_one_unit():
+    effective, _ = resolve(
+        '{ templated: "${A:-${BROKEN!}}${GOOD}" }',
+        environ={"GOOD": "ok"},
+    )
+    assert effective["templated"] == "${A:-${BROKEN!}}ok"
+
+
+def test_unquoted_nested_template_resolves():
+    effective, _ = resolve(
+        "{ templated: ${A:-${B:-fallback}} }",
+        environ={},
+    )
+    assert effective["templated"] == "fallback"
+
+
+def test_union_member_tries_conversions_in_declaration_order():
+    descriptor = compile_descriptor(
+        """{descriptor_version:"1.0",root:{type:"object",children:{
+          choice:{type:"union",children_options:[
+            {type:"object",children:{value:{type:"int",env:{allowed:true,convert:"int"}}}},
+            {type:"object",children:{value:{type:"string",env:{allowed:true,convert:"string"}}}}
+          ]}}}}"""
+    )
+    for raw, environment, expected in (
+        ("${VALUE}", "42", 42),
+        ('"${VALUE}"', "text", "text"),
+    ):
+        document = Document("{choice:{value:" + raw + "}}")
+        value, issues = build_effective(
+            document.stored_value(document.root),
+            descriptor.root,
+            Resolver(environ={"VALUE": environment}, dotenv={}, overrides={}),
+        )
+        assert not issues
+        assert value["choice"]["value"] == expected
+
+
+def test_forbidden_dynamic_keys_get_no_defaults_or_substitutions():
+    descriptor = compile_descriptor(
+        """{descriptor_version:"1.0",root:{type:"object",children:{
+          values:{type:"object",key_pattern:"^[a-z]+$",
+            additional_children:{type:"object",children:{
+              inner:{type:"int",default:7},
+              env:{type:"string",env:{allowed:true}}
+            }}}
+        }}}"""
+    )
+    document = Document(
+        '{values:{allowed:{},Bad:{env:"${SECRET}"}}}'
+    )
+    provenance = {}
+    value, issues = build_effective(
+        document.stored_value(document.root),
+        descriptor.root,
+        Resolver(environ={"SECRET": "hidden"}, dotenv={}, overrides={}),
+        provenance=provenance,
+    )
+    assert not issues
+    assert value["values"]["allowed"]["inner"] == 7
+    assert value["values"]["Bad"] == {"env": "${SECRET}"}
+    assert "/values/Bad/env" not in provenance
+
+
 def test_effective_at_returns_default_for_absent_leaves():
     descriptor = compile_descriptor(DESCRIPTOR, strict=True)
     value, issues = effective_at(MISSING, node_at(descriptor, "/with_default"), Resolver(environ={}), "/x")

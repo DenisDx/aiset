@@ -9,6 +9,6 @@ from __future__ import annotations
 __version__ = "0.1.0"
 
 from .errors import AisetError  # noqa: E402
-from .merge import merge  # noqa: E402
+from .merge import ImportResult, merge, merge_import  # noqa: E402
 
-__all__ = ["AisetError", "merge", "__version__"]
+__all__ = ["AisetError", "ImportResult", "merge", "merge_import", "__version__"]

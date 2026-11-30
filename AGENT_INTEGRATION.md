@@ -368,15 +368,16 @@ revision check.
 | Call | Returns | Permission | Notes |
 |---|---|---|---|
 | `register(document_id, path, descriptor_source, *, resolver=None, typedef_sources=(), fragments=())` | `DocumentRegistration` | none | Once per document at startup; the allowlist. A symlink is allowed unless `Settings.symlinks_allowed=False`. |
-| `load(document_id, *, principal)` | `LoadResult` | `settings_read_effective` | Validates and caches; returns `revision`, `descriptor_revision`, `provenance`, `issues`. |
+| `load(document_id, *, principal)` | `LoadResult` | `settings_read_effective` | Validates and caches; inaccessible secret rows/provenance are projected out while permitted siblings remain. |
 | `load_lkg(document_id, *, principal)` | `LoadResult` | `settings_load_lkg` | Falls back to the last valid file when the current one is invalid. |
 | `reread(document_id, *, principal=None)` | `LoadResult` | none | Explicit re-read after an external edit. Host-internal: it returns effective values and is not exposed over HTTP. |
-| `get(document_id, path, *, view="source", principal)` | `GetResult` | `settings_read_source` / `settings_read_effective` | `value_text` is the source fragment; `effective` the resolved value. |
+| `get(document_id, path, *, view="source", principal, locale=None, translator=None)` | `GetResult` | `settings_read_source` / `settings_read_effective` | Source/effective read; `locale` and a host translator resolve descriptor text. |
 | `validate(document_id, path, value_text, *, expected_revision, expected_descriptor_revision, principal)` | `ValidateResult` | `settings_validate` | `valid`, `preservable`, `issues`; writes nothing. |
 | `validate_document(document_id, source, *, principal)` | `ValidateResult` | `settings_validate` | Validate a whole candidate document; writes nothing, no LKG. |
 | `doctor(document_id, *, principal, fix=False, expected_revision=None, expected_descriptor_revision=None)` | `DoctorReport` | `settings_read_effective`; `settings_write` only when `fix` requests a write | Report every issue with a fix class; `fix` repairs the named classes. Writes only when the result is fully valid; the revisions are optional for a report. |
 | `set(document_id, path, value_text, *, expected_revision, expected_descriptor_revision, principal)` | `SetResult` | `settings_write` | One path; probes, hooks, callbacks, application. |
-| `tree(document_id, path="", *, view="source", principal, locale=None)` | `dict` | same as `get` | Snapshot; see section 12. |
+| `create(document_id, source, *, expected_descriptor_revision, principal)` | `SetResult` | `settings_write` | Exclusive validated seed; existing bytes return `409` and stay unchanged. |
+| `tree(document_id, path="", *, view="source", principal, locale=None, translator=None)` | `dict` | same as `get` | Snapshot; locale survives editor reloads. |
 | `apply_operations(document_id, operations, *, expected_revision, expected_descriptor_revision, principal, dry_run=False)` | `OperationsResult` | `settings_validate` / `settings_write` | Atomic batch; see section 13. |
 | `env_status(document_id, names, *, principal)` | `dict[str, bool]` | `settings_read_source` | Presence only; at most 64 valid names; values never returned. |
 | `rollback(document_id, reason, *, principal)` | `SetResult` | `settings_write` | Restore the previous valid file. No revision pair; it is a host recovery action, not a user edit. |
@@ -417,6 +418,7 @@ probe) opts in with `public_documents=True`.
 | POST | `/validate` | `document`, `path`, `value_text`, revisions | `ValidateResult` |
 | POST | `/value` | same | `SetResult` |
 | POST | `/document/validate` | `document`, `source` | `ValidateResult` for a whole candidate |
+| POST | `/document/create` | `document`, `source`, expected descriptor revision | `SetResult`; `201` on exclusive create |
 | POST | `/document/doctor` | `document`, `fix`, revisions | `DoctorReport` |
 | POST | `/operations` | `document`, `operations`, revisions | `OperationsResult` (writes) |
 | POST | `/operations/validate` | same | `OperationsResult` with `dry_run: true` |
@@ -424,7 +426,7 @@ probe) opts in with `public_documents=True`.
 | POST | `/load` | `document` | `LoadResult` |
 | POST | `/load/lkg` | `document` | `LoadResult` |
 | POST | `/descriptor/validate` | `descriptor_source`, `mode=default\|strict` | diagnostic; no document and no permission |
-| POST | `/merge` | `base`, `update`, `prefer=base\|update` | `{"ok": true, "prefer": ..., "merged": ...}` |
+| POST | `/merge` | `base`, `update`, `prefer`, `array_mode` | `{"ok": true, "prefer": ..., "array_mode": ..., "merged": ...}` |
 
 Success envelope: `{"ok": true, ...}`.
 Error envelope: `{"ok": false, "error": {"code", "message", "issues"?}}`.

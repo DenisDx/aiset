@@ -385,6 +385,11 @@ assert(warnings.length === 1 && /styl/.test(warnings[0]),
 
 const host = doc.createElement();
 const first = aiset.mountTree(host, { document: "demo2" });
+const localized = aiset.mountTree(doc.createElement(), {
+  document: "localized", locale: "ru-RU"
+});
+assert(calls.some((call) => call.url.indexOf("locale=ru-RU") >= 0),
+       "the host locale must survive the tree reload request");
 aiset.mountTree(doc.createElement(), { document: "demo3" });
 
 first.stageOperations([{ op: "set", path: "/server/port", value_text: "8384" }], "user");

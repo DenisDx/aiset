@@ -39,7 +39,8 @@ synchronous; HTTP/MCP adapters may wrap them asynchronously.
 
 ```python
 service.load(document_id, *, principal) -> LoadResult
-service.get(document_id, path, *, view="source", principal) -> GetResult
+service.get(document_id, path, *, view="source", principal,
+            locale=None, translator=None) -> GetResult
 service.validate(document_id, path, value_text, *,
                  expected_revision, expected_descriptor_revision,
                  principal) -> ValidateResult
@@ -49,6 +50,8 @@ service.doctor(document_id, *, principal, fix=False,
 service.set(document_id, path, value_text, *,
             expected_revision, expected_descriptor_revision,
             principal) -> SetResult
+service.create(document_id, source, *,
+               expected_descriptor_revision, principal) -> SetResult
 service.descriptor(document_id, *, view="authorized", principal) -> DescriptorResult
 service.validate_descriptor(descriptor_source, *, mode="default",
                             principal=None) -> DescriptorDiagnostic
@@ -66,7 +69,8 @@ Argument rules:
 - `source`: a whole candidate document for `validate_document`, which writes
   nothing and does not consult the LKG path.
 - `expected_revision`, `expected_descriptor_revision`: opaque strings, required
-  for `validate` and `set`.
+  for `validate` and `set`; `create` requires only the descriptor revision and
+  never treats a missing source revision as permission to replace bytes.
 - `principal`: required for anything that reads or writes; it is `None` only
   for `validate_descriptor` (which has no document).
 - `paths`, `callback`: used by `subscribe`; see section 13.
@@ -78,6 +82,9 @@ Revision channels:
 - `source_revision`: opaque; changes on any byte change, including comments and
   whitespace (SPEC_.md 7.3).
 - `descriptor_revision`: opaque; separate from the source revision.
+  With typedef sources or fragments it is the ordered, unambiguous digest of
+  the main source, every extra source and every fragment mount. A single-source
+  descriptor keeps its historical token.
 - `layer_revision`: internal opaque token for the host layer/provenance snapshot.
 - `hook_registry_revision`: internal opaque token for hook registrations.
 
@@ -264,6 +271,11 @@ does not replace the current file. If none is valid, it returns
 `NO_VALID_BACKUP`. The operation requires `settings_load_lkg` and records an
 audit event without exposing resolved secrets or an absolute filesystem path.
 
+Whole-document `load` and `load_lkg` apply the same secret projection as
+field/tree reads: inaccessible rows and their provenance are omitted, while
+permitted siblings remain available. A whole-document value is not a bypass
+around `settings_read_secret`.
+
 ## 9. Write results
 
 Validate:
@@ -310,6 +322,19 @@ restart. A committed write whose callback fails returns `stored: true` with
 `commit_report` carries the store's explicit commit state (SPEC_.md 7.3),
 including `uncertain` for a result that needs a re-read.
 
+Create is a separate operation for an allowlisted but absent file:
+
+```http
+POST {base}/document/create
+{"document":"main","source":"{ ... }",
+ "expected_descriptor_revision":"opaque-descriptor-revision"}
+```
+
+It requires `settings_write`, validates the complete source and creates with an
+exclusive precondition. Existing bytes always produce `REVISION_CONFLICT` and
+are never replaced. HTTP success is `201`; a normal `load` of an absent
+registered document is `404`, not an implicit seed.
+
 ## 10. HTTP routes
 
 `{base}` denotes the configured mount prefix (for example `/api/settings`).
@@ -324,6 +349,7 @@ including `uncertain` for a result that needs a re-read.
 | POST | `{base}/validate` | `validate` |
 | POST | `{base}/value` | `set` |
 | POST | `{base}/document/validate` | `validate_document` (read-only candidate) |
+| POST | `{base}/document/create` | create an absent registered document |
 | POST | `{base}/document/doctor` | `doctor` (section 20a) |
 | POST | `{base}/operations/validate` | `apply_operations(dry_run=True)` (section 20) |
 | POST | `{base}/operations` | `apply_operations` (section 20) |
@@ -484,13 +510,18 @@ function: it does not read or write the store, does not use revisions, and does
 not preserve source comments. Its full semantics are in SPEC_.md section 10.1.
 
 ```python
-aiset.merge(base, update, *, prefer="base") -> merged
+aiset.merge(base, update, *, prefer="base", array_mode="replace") -> merged
 ```
 
 - `base`, `update`: JSON-compatible values (in practice, objects).
 - `merged`: a new value; the inputs are not mutated.
-- `prefer` selects who wins a conflict; an unknown value raises `ValueError`.
-  Recursion is identical in both modes; see SPEC_.md correction 5.
+- `prefer` selects who wins a conflict; an unknown value raises a compatible
+  `ValueError` and `AisetError` with `BAD_REQUEST`. Recursion is identical in
+  both modes; see SPEC_.md correction 5.
+- `array_mode="replace"` keeps whole-array replacement. `"both"` makes a stable
+  base-first union and appends update-only elements; `"object"` keeps the same
+  union for object elements and takes non-objects only from the update. `prefer`
+  chooses the representation of a duplicate.
 
 | `prefer` | Conflict winner | Use |
 |---|---|---|
@@ -508,10 +539,25 @@ conveniences for hosts that want to merge without importing aiset:
 
 | Method | Route | Body | Result |
 |---|---|---|---|
-| POST | `{base}/merge` | `{"base": {...}, "update": {...}, "prefer": "base"}` | `{"ok": true, "prefer": ..., "merged": {...}}` |
+| POST | `{base}/merge` | `{"base": {...}, "update": {...}, "prefer": "base", "array_mode": "replace"}` | `{"ok": true, "prefer": ..., "array_mode": ..., "merged": {...}}` |
 
 The route uses the same authorization as reads and carries ordinary JSON values
 (no document IDs or revisions are involved).
+
+The descriptor-aware import pass is separate:
+
+```python
+result = aiset.merge_import(
+    loaded, existing, descriptor.root, *,
+    load_preference="loaded", array_mode="replace",
+    preserve_local_secrets=True, can_import_secret=False,
+)
+```
+
+`result.value` is the imported value and `result.provenance` records element
+sources. Existing local secrets survive by default. Import-only secrets are
+omitted unless `can_import_secret` is true. A host validates the result through
+the normal service boundary; diagnostics never carry imported secret values.
 
 ## 15. Config object API
 
@@ -519,10 +565,12 @@ A Config object bundles data with origin and metadata and provides creation,
 update, and save. Its semantics are in SPEC_.md section 10.2.
 
 ```python
-Config.load(path, *, mount=None, typedef_sources=None, principal) -> Config
+Config.load(path, *, mount=None, typedef_sources=None, principal,
+            service=None, descriptor_path=None) -> Config
 config.data                        # the JSON-compatible value
+config.editable_data               # loaded document base
 config.origin                      # {file, loaded_at, mount}
-config.update(other, *, prefer="base") -> Config   # merge other onto this
+config.update(other, *, prefer="base", array_mode="replace") -> Config
 config.reload()                    # re-read from disk (SPEC_.md 10.4)
 config.save(*, expected_revision, expected_descriptor_revision) -> SetResult
 config.subscribe(paths, callback, *, principal) -> Subscription
@@ -538,13 +586,17 @@ config.rollback(reason)
   collects the list (see the example in SPEC_.md 10.2). Template-name collisions
   across the main descriptor and the sources are descriptor errors (SPEC_.md
   4.3).
+- `config.data` is a derived mount view; `config.editable_data` is the editable
+  document base. `reload()` rebuilds the view, and `update()` retains service
+  binding and revision.
 - `config.update(other, *, prefer="base")`: uses the merge operation
   (section 14); returns a new Config; the base is not mutated. The default keeps
   the base on a conflict.
 - `config.reload()`: re-reads the file (and layers) from disk and applies the
   external-edit rules of SPEC_.md 10.4.
-- `config.save(...)`: validates, persists, and reports application status
-  through the same pipeline as `service.set`.
+- `config.save(...)`: requires explicit `pointer` and `value_text`, validates
+  and persists through `service.set`, then reloads the editable base. A merged
+  or mounted derived view is never reserialized as the document root.
 - `config.rollback(reason)`: shifts the backup chain down by one level (undoing
   the last change, SPEC_.md 10.3/14.8.4), audit-logs the reason, and reports
   `restart_required`; the host owns the decision and performs the restart.
@@ -633,11 +685,18 @@ the whole document from a single revision instead of issuing one request per
 node (proposal `proposal_demo2.md` section 8.1).
 
 ```python
-service.tree(document_id, path="", *, view="source", principal, locale=None) -> dict
+service.tree(document_id, path="", *, view="source", principal,
+             locale=None, translator=None) -> dict
 ```
 
-`locale` selects localized descriptor text for `description` and `title`; an
-absent or unavailable locale falls back to the text's default language.
+`locale` selects localized descriptor text for `description` and `title`.
+Supported language primaries have 2-3 or 5-8 ASCII letters (reserved
+four-letter primaries are rejected); `x-*` private use is allowed. Lookup uses
+RFC 4647 truncation (`ru-RU` may fall back to `ru`). A host may pass
+`translator(key, locale)`: active-locale translation → active inline text →
+default-language translation → default inline text. String-form text remains
+a valid literal translation key. Comments are never translated and a resolved
+string is never passed through translation a second time.
 
 HTTP:
 
@@ -673,7 +732,7 @@ Each node carries:
 | `origin` | `file`, `environment` (with `variable`), `default`, or `absent` |
 | `default_applied` | `true` when an effective default is shown |
 | `type`, `apply`, `field` | Descriptor metadata; `field` is the authorized node description, with `description` and `title` resolved for the requested `locale` |
-| `field.description_localized`, `field.title_localized` | Full localized value for a descriptor text written as an object: `{default, text}` with normalized language tags. Omitted for the string form. |
+| `field.description_localized`, `field.title_localized` | Full localized value for an object form: `{default?, text, key?}` with normalized tags. `key` is optional, nonempty and shareable. Omitted for the string form. |
 | `matched_option` | Index into `children_options` of the `union` alternative the stored value validated against; absent when none matches |
 | `children`, `items` | Child nodes. For a `union`, the active alternative's object children or array items; the union keeps `type: union` and its shape chooser. |
 | `access_denied` | `true` for a secret node the principal may not read; its values are omitted, never redacted |

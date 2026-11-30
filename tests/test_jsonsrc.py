@@ -147,6 +147,57 @@ def test_object_replacement_keeps_comments():
     assert "element4: 600" in after
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_object_replacement_preserves_nested_comment_bytes(newline):
+    source = newline.join(
+        [
+            "{",
+            "  o: {",
+            "    p: {",
+            "      a: 1,",
+            "      /* keep */ b: 2,",
+            "    },",
+            "  },",
+            "}",
+        ]
+    )
+    after = Document(source).apply_set("/o", "{p:{a:3,b:2}}")
+    reparsed = Document(after)
+    assert reparsed.stored_value(reparsed.root) == {"o": {"p": {"a": 3, "b": 2}}}
+    assert "/* keep */" in after
+    assert [comment.text for comment in reparsed.comments] == ["/* keep */"]
+    assert newline in after
+    if newline == "\r\n":
+        assert "\n" not in after.replace("\r\n", "")
+    else:
+        assert "\r\n" not in after
+
+
+@pytest.mark.parametrize("container", ["object", "array"])
+def test_missing_container_separator_is_rejected_at_next_member(container):
+    source = "{a:1 b:2}" if container == "object" else "[1 2]"
+    with pytest.raises(ParseError, match="Expected ','"):
+        Document(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "{a /* key */ : /* value */ 1 /* before comma */ , /* next */ b:2}",
+        "[1 /* before comma */ , /* next */ 2]",
+        "{a:1, /* before close */}",
+        "[1, /* before close */]",
+    ],
+)
+def test_container_separator_accepts_trivia_on_both_sides(source):
+    assert Document(source).stored_value(Document(source).root) in (
+        {"a": 1, "b": 2},
+        [1, 2],
+        {"a": 1},
+        [1],
+    )
+
+
 def test_object_replacement_dropping_commented_child_is_rejected():
     document = Document(fx.COMMENT_OWNERSHIP)
     before = document.text
