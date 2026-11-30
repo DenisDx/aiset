@@ -826,3 +826,13 @@ holds the reproductions and stays the record of what was asked for.
   - Tests added across `test_jsonsrc.py`, `test_descriptor.py`,
     `test_tree_and_operations.py`, `test_http.py`, and `test_app.py`.
   - `./test.sh`: 490 passed (was 463).
+
+- 2026-11-30. Implemented the local mixed-tree secret projection follow-up.
+  - A restricted container row with a secret descendant now carries
+    authorized child rows but omits aggregate source/effective values,
+    comments, template fallback, resolved origin and descriptor value metadata.
+  - Active union alternatives use the same rule; inactive secret alternatives
+    do not deny a safe active aggregate.
+  - Python and HTTP regressions cover mixed root/nested objects, arrays, unions,
+    stored/inline/resolved/default markers and the authorized administrator
+    view. `./test.sh`: 591 passed.

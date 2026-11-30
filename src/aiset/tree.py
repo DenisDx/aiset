@@ -149,8 +149,15 @@ class _TreeBuilder:
                 )
                 origin = _origin_of(provenance, path, self.state.provenance)
 
-        if node is not None and not self.can_read_secret and node.secret:
-            # This secret row is denied; permitted siblings remain traversable.
+        if (
+            node is not None
+            and node.type != "union"
+            and not self.can_read_secret
+            and self._subtree_has_secret(node)
+        ):
+            # A container with an inaccessible descendant cannot expose its
+            # aggregate value. Its individually authorized children are still
+            # built below, so a mixed snapshot remains useful.
             denied = True
 
         # The alternative a union value validated as. Its shape owns the
@@ -162,13 +169,11 @@ class _TreeBuilder:
             matched_option = _matched_option(stored, node, path, self.limits)
             if matched_option is not None:
                 active_option = node.option_nodes[matched_option]
-        if (
-            active_option is not None
-            and not self.can_read_secret
-            and self._subtree_has_secret(active_option)
-        ):
-            denied = True
-
+                if (
+                    not self.can_read_secret
+                    and self._subtree_has_secret(active_option)
+                ):
+                    denied = True
         kind = kind_hint or _kind_of(self.state.registration, node, path)
         if active_option is not None and active_option.type in ("object", "array"):
             kind = active_option.type
@@ -188,7 +193,7 @@ class _TreeBuilder:
             "path": path,
             "exists": exists,
             "access_denied": denied,
-            "origin": origin,
+            "origin": {"kind": "file"} if denied else origin,
             "kind": kind,
             "capabilities": capabilities,
         }
@@ -203,7 +208,7 @@ class _TreeBuilder:
             # Comments of the source file: the only place that explains why a
             # value is written the way it is.
             entry["comments"] = notes
-        if default_applied:
+        if default_applied and not denied:
             entry["default_applied"] = True
         if node is not None:
             entry["field"] = node.describe(
@@ -220,7 +225,7 @@ class _TreeBuilder:
             entry["type"] = "undeclared"
             entry["apply"] = None
             entry["field"] = None
-        if isinstance(cst, TemplateNode):
+        if isinstance(cst, TemplateNode) and not denied:
             # An unquoted ${VAR} / ${VAR:-default} node: the host edits the
             # variable name and the inline default separately.
             entry["template"] = {"name": cst.name, "default": cst.default}

@@ -303,7 +303,8 @@ Rules for that snippet:
   the supplied `.env` mapping, the inline `:-` default, then the descriptor
   default (section 10).
 - A principal without `settings_read_secret` never receives a secret subtree: the
-  whole subtree is denied, not redacted.
+  whole fragment is denied, not redacted. In a mixed tree snapshot only the
+  aggregate row loses its values; authorized sibling rows stay readable.
 - `principal_from_scope` may be sync or async; an awaitable is awaited before
   dispatch. Returning anything other than a `Principal` falls back to the other
   resolver, and eventually to the demo principal - do not rely on that fallback.
@@ -1024,8 +1025,8 @@ user is about to apply; that preview is not part of the snapshot.)
 | `field` | Descriptor metadata: `type`, `title`, `description`, `default`, constraints, `enum`, `apply`, `env`, `ui`, `nullable`, `required`, `read_only`, `secret`, `children_options`, `children` (an array's item shape) and `additional_children`. `title`/`description` are resolved for the requested `locale`; `title_localized`/`description_localized` carry the full `{default, text}` map for the object form. |
 | `additional_child` | The descriptor of a permitted dynamic key, when the node is an object collection. |
 | `comments` | Source comments that introduce the node, markers removed, decorative rules dropped. |
-| `template` | `name` and inline `default` of a stored `${VAR}` / `${VAR:-default}`. |
-| `access_denied` | Set instead of values when a secret subtree is addressed. |
+| `template` | `name` and inline `default` of a stored `${VAR}` / `${VAR:-default}`; omitted when denied. |
+| `access_denied` | Set when the row is secret or its aggregate contains a secret descendant. Values, template fallback and resolved origin are omitted; permitted child rows remain. |
 | `default_applied` | Effective view only: the descriptor default is in use. |
 
 `kind` is decided by the parent, not by the node type: a string inside an array

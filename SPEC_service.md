@@ -735,13 +735,13 @@ Each node carries:
 | `field.description_localized`, `field.title_localized` | Full localized value for an object form: `{default?, text, key?}` with normalized tags. `key` is optional, nonempty and shareable. Omitted for the string form. |
 | `matched_option` | Index into `children_options` of the `union` alternative the stored value validated against; absent when none matches |
 | `children`, `items` | Child nodes. For a `union`, the active alternative's object children or array items; the union keeps `type: union` and its shape chooser. |
-| `access_denied` | `true` for a secret node the principal may not read; its values are omitted, never redacted |
+| `access_denied` | `true` for a secret node, or for a container whose aggregate includes an inaccessible descendant; aggregate values and value-bearing metadata are omitted, never redacted |
 | `kind` | `array`, `array_item`, `object`, `dynamic_key`, `leaf`, or `undeclared` (decided by the parent) |
 | `capabilities` | `edit`, `add`, `remove`, `reorder`, `add_child`, `remove_child`, `key_options`, `key_pattern`; `unsupported` names a recognized-but-unexecuted capability (for example `hooks`), in which case every action is false |
 | `children`, `items` | Recursive nodes for objects and arrays |
 | `additional_child` | Field description of dynamic values, used to create a property |
 | `comments` | Comments of the source file that introduce the node, markers removed; decorative section rules are dropped |
-| `template` | `name` and inline `default` of a stored `${VAR}` / `${VAR:-default}`; absent for a plain value |
+| `template` | `name` and inline `default` of a stored `${VAR}` / `${VAR:-default}`; omitted for a plain or denied value |
 
 `kind` is decided by the parent, not by the node type: a string inside an array
 is an `array_item`, because `remove` and `move` address the item path itself.
@@ -755,9 +755,11 @@ conversion, the default, the constraints and the value as written. A node whose
 `field.default` is declared also gets a small button that stages that default;
 the button is disabled while the stored value already is the default.
 
-The snapshot is consistent with one source and one descriptor revision; a
-secret subtree is reported as `access_denied` without values, while the
-single-value `get` API still denies such a fragment entirely (section 5).
+The snapshot is consistent with one source and one descriptor revision. A
+denied container still carries its individually authorized `children`/`items`,
+but its aggregate `value_text` and `effective` values, comments, template
+fallback and resolved origin are omitted. The single-value `get` API still
+denies a fragment containing an inaccessible secret entirely (section 5).
 
 ## 20. Atomic structural operations
 

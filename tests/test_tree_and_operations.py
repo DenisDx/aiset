@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -103,6 +104,144 @@ def test_tree_marks_read_only_and_secret_nodes(service):
     assert paths["/credentials/api_key"]["access_denied"] is True
     assert paths["/credentials/api_key"]["value_text"] is None
     assert paths["/credentials"]["capabilities"]["edit"] is False
+
+
+def _secret_projection_service(tmp_path: Path) -> Service:
+    """Service with distinct source, inline and resolved secret markers."""
+    target = tmp_path / "secret-projection.json5"
+    target.write_text(
+        """{
+  public: "PUBLIC_OK",
+  nested: {
+    public: "NESTED_PUBLIC_OK",
+    stored: "SOURCE_SECRET",
+    templated: ${PASSWORD:-INLINE_SECRET},
+  },
+  rows: [
+    { public: "ROW_PUBLIC_OK", secret: "ROW_SOURCE_SECRET" },
+  ],
+  choice: {
+    public: "UNION_PUBLIC_OK",
+    secret: "UNION_SOURCE_SECRET",
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    descriptor = """{
+      descriptor_version: "1.0",
+      root: { type: "object", children: {
+        public: { type: "string" },
+        nested: { type: "object", default: { stored: "DEFAULT_SECRET" }, children: {
+          public: { type: "string" },
+          stored: { type: "string", secret: true },
+          templated: {
+            type: "string", secret: true,
+            env: { allowed: true, convert: "string" },
+          },
+        } },
+        rows: { type: "array", children: { type: "object", children: {
+          public: { type: "string" },
+          secret: { type: "string", secret: true },
+        } } },
+        choice: { type: "union", children_options: [
+          { type: "object", children: {
+            public: { type: "string" },
+            secret: { type: "string", secret: true },
+          } },
+          { type: "string" },
+        ] },
+      } },
+    }"""
+    service = Service()
+    service.register(
+        "secret-projection",
+        target,
+        descriptor,
+        resolver=Resolver(
+            overrides={"PASSWORD": "RESOLVED_SECRET"},
+            environ={},
+            dotenv={},
+        ),
+    )
+    return service
+
+
+def test_mixed_tree_snapshots_never_serialize_secret_aggregates(tmp_path):
+    service = _secret_projection_service(tmp_path)
+    reader = Principal(
+        id="restricted",
+        permissions=frozenset({"settings_read_source", "settings_read_effective"}),
+    )
+    secret_markers = (
+        "SOURCE_SECRET",
+        "INLINE_SECRET",
+        "RESOLVED_SECRET",
+        "DEFAULT_SECRET",
+        "ROW_SOURCE_SECRET",
+        "UNION_SOURCE_SECRET",
+    )
+
+    for view in ("source", "effective"):
+        for path in ("", "/nested", "/rows", "/rows/0", "/choice"):
+            snapshot = service.tree(
+                "secret-projection", path, view=view, principal=reader
+            )
+            serialized = json.dumps(snapshot, ensure_ascii=False)
+            assert not any(marker in serialized for marker in secret_markers)
+            root = snapshot["node"]
+            assert root["value_text"] is None
+            if view == "effective":
+                assert root["effective"] is None
+            assert root["origin"] == {"kind": "file"}
+
+        full = service.tree("secret-projection", view=view, principal=reader)
+        nodes = {node["path"]: node for node in _flatten(full["node"])}
+        assert nodes["/public"]["access_denied"] is False
+        assert nodes["/nested/public"]["access_denied"] is False
+        assert nodes["/rows/0/public"]["access_denied"] is False
+        assert nodes["/choice/public"]["access_denied"] is False
+        if view == "source":
+            assert nodes["/public"]["value_text"] == '"PUBLIC_OK"'
+            assert nodes["/nested/public"]["value_text"] == '"NESTED_PUBLIC_OK"'
+            assert nodes["/rows/0/public"]["value_text"] == '"ROW_PUBLIC_OK"'
+            assert nodes["/choice/public"]["value_text"] == '"UNION_PUBLIC_OK"'
+        else:
+            assert nodes["/public"]["effective"] == "PUBLIC_OK"
+            assert nodes["/nested/public"]["effective"] == "NESTED_PUBLIC_OK"
+            assert nodes["/rows/0/public"]["effective"] == "ROW_PUBLIC_OK"
+            assert nodes["/choice/public"]["effective"] == "UNION_PUBLIC_OK"
+        for path in (
+            "/nested/stored",
+            "/nested/templated",
+            "/rows/0/secret",
+            "/choice/secret",
+        ):
+            assert nodes[path]["access_denied"] is True
+            assert nodes[path]["value_text"] is None
+            assert "template" not in nodes[path]
+            assert nodes[path].get("effective") is None
+
+
+def test_admin_tree_preserves_full_source_and_effective_secret_values(tmp_path):
+    service = _secret_projection_service(tmp_path)
+    principal = Principal.demo()
+    source = service.tree(
+        "secret-projection", view="source", principal=principal
+    )
+    effective = service.tree(
+        "secret-projection", view="effective", principal=principal
+    )
+
+    assert "SOURCE_SECRET" in source["node"]["value_text"]
+    assert "INLINE_SECRET" in source["node"]["value_text"]
+    assert "RESOLVED_SECRET" not in source["node"]["value_text"]
+    assert effective["node"]["effective"]["nested"]["templated"] == "RESOLVED_SECRET"
+    assert source["node"]["field"]["children"]["nested"]["default"] == {
+        "stored": "DEFAULT_SECRET"
+    }
+    assert source["revision"] == effective["revision"]
+    assert source["descriptor_revision"] == effective["descriptor_revision"]
 
 
 def test_tree_capabilities_distinguish_real_add_and_remove_actions(tmp_path):

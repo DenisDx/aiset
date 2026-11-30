@@ -349,8 +349,10 @@ class Node:
         redact_secrets: bool = False,
     ) -> dict[str, Any]:
         """Field metadata; an optional locale selects localized text."""
+        secret_self = redact_secrets and self.secret
+        secret_aggregate = redact_secrets and _node_has_secret(self)
         out: dict[str, Any] = {"type": self.type}
-        text_fields = () if redact_secrets and self.secret else (
+        text_fields = () if secret_self else (
             (
                 "description",
                 _resolve_localized(
@@ -367,17 +369,17 @@ class Node:
         for key, value in text_fields + (
             ("required", self.required),
             ("nullable", self.nullable),
-            ("default", None if redact_secrets and self.secret else self.default),
-            ("enum", None if redact_secrets and self.secret else self.enum),
-            ("const", None if redact_secrets and self.secret else self.const),
-            ("minimum", None if redact_secrets and self.secret else self.minimum),
-            ("maximum", None if redact_secrets and self.secret else self.maximum),
-            ("min_length", None if redact_secrets and self.secret else self.min_length),
-            ("max_length", None if redact_secrets and self.secret else self.max_length),
-            ("pattern", None if redact_secrets and self.secret else self.pattern),
-            ("min_items", None if redact_secrets and self.secret else self.min_items),
-            ("max_items", None if redact_secrets and self.secret else self.max_items),
-            ("unique_items", None if redact_secrets and self.secret else self.unique_items),
+            ("default", None if secret_aggregate else self.default),
+            ("enum", None if secret_aggregate else self.enum),
+            ("const", None if secret_aggregate else self.const),
+            ("minimum", None if secret_self else self.minimum),
+            ("maximum", None if secret_self else self.maximum),
+            ("min_length", None if secret_self else self.min_length),
+            ("max_length", None if secret_self else self.max_length),
+            ("pattern", None if secret_self else self.pattern),
+            ("min_items", None if secret_self else self.min_items),
+            ("max_items", None if secret_self else self.max_items),
+            ("unique_items", None if secret_self else self.unique_items),
             ("apply", self.apply),
             ("secret", self.secret),
             ("read_only", self.read_only),
@@ -386,17 +388,17 @@ class Node:
                 out[key] = value
         if (
             include_localized
-            and not (redact_secrets and self.secret)
+            and not secret_self
             and self.description_localized is not None
         ):
             out["description_localized"] = dict(self.description_localized)
         if (
             include_localized
-            and not (redact_secrets and self.secret)
+            and not secret_self
             and self.title_localized is not None
         ):
             out["title_localized"] = dict(self.title_localized)
-        if self.env_allowed and not (redact_secrets and self.secret):
+        if self.env_allowed and not secret_self:
             out["env"] = {"allowed": True}
             if self.env_convert:
                 out["env"]["convert"] = self.env_convert
@@ -437,22 +439,37 @@ class Node:
                 include_localized=include_localized,
                 redact_secrets=redact_secrets,
             )
-        if self.key_pattern and not (redact_secrets and self.secret):
+        if self.key_pattern and not secret_self:
             out["key_pattern"] = self.key_pattern
-        if self.key_enum and not (redact_secrets and self.secret):
+        if self.key_enum and not secret_self:
             out["key_enum"] = list(self.key_enum)
-        if self.ui and not (redact_secrets and self.secret):
+        if self.ui and not secret_aggregate:
             out["ui"] = dict(self.ui)
-        if self.helper and not (redact_secrets and self.secret):
+        if self.helper and not secret_aggregate:
             out["helper"] = dict(self.helper)
-        if self.hooks and not (redact_secrets and self.secret):
+        if self.hooks and not secret_self:
             out["hooks"] = {
                 event: [dict(binding) for binding in bindings]
                 for event, bindings in self.hooks.items()
             }
-        if self.validators and not (redact_secrets and self.secret):
+        if self.validators and not secret_aggregate:
             out["validators"] = list(self.validators)
         return out
+
+
+def _node_has_secret(node: "Node | None") -> bool:
+    """Whether one compiled descriptor subtree contains an inaccessible value."""
+    if node is None:
+        return False
+    if node.secret:
+        return True
+    if any(_node_has_secret(child) for child in (node.children or {}).values()):
+        return True
+    if any(_node_has_secret(option) for option in node.option_nodes or ()):
+        return True
+    if _node_has_secret(node.item_node):
+        return True
+    return _node_has_secret(node.additional_children)
 
 
 @dataclass

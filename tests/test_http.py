@@ -445,3 +445,42 @@ def test_tree_route_passes_the_locale_to_localized_text(tmp_path):
             return
         pending.extend(node.get("children", []))
     raise AssertionError("retries not found")
+
+
+def test_http_tree_omits_mixed_secret_aggregate_markers(tmp_path):
+    from aiset.service import Principal
+    from tests.test_tree_and_operations import _secret_projection_service
+
+    service = _secret_projection_service(tmp_path)
+    reader = Principal(
+        id="restricted-http",
+        permissions=frozenset({"settings_read_source", "settings_read_effective"}),
+    )
+    client = Client(create_app(service, principal_resolver=lambda environ: reader))
+    markers = (
+        "SOURCE_SECRET",
+        "INLINE_SECRET",
+        "RESOLVED_SECRET",
+        "DEFAULT_SECRET",
+        "ROW_SOURCE_SECRET",
+        "UNION_SOURCE_SECRET",
+    )
+
+    for view in ("source", "effective"):
+        status, payload = client.get(
+            "/api/settings/tree",
+            f"document=secret-projection&view={view}",
+        )
+        assert status == 200
+        serialized = json.dumps(payload, ensure_ascii=False)
+        assert not any(marker in serialized for marker in markers)
+        assert payload["node"]["access_denied"] is True
+        assert payload["node"]["value_text"] is None
+
+    admin_client = Client(create_app(service))
+    status, admin = admin_client.get(
+        "/api/settings/tree",
+        "document=secret-projection&view=effective",
+    )
+    assert status == 200
+    assert admin["node"]["effective"]["nested"]["templated"] == "RESOLVED_SECRET"
