@@ -70,6 +70,7 @@ class ValidationContext:
 
     limits: Limits = field(default_factory=Limits)
     issues: list[ValueIssue] = field(default_factory=list)
+    allow_undeclared: bool = False
 
     def add(self, path: str, rule: str, message: str, severity: str = "error") -> None:
         self.issues.append(ValueIssue(path=path, rule=rule, message=message, severity=severity))
@@ -200,7 +201,10 @@ def validate_value(
     """Validate one value against its descriptor node."""
     issues: list[ValueIssue] = []
     if node is None:
-        issues.append(ValueIssue(path, "undeclared_path", "Path is not declared by the descriptor"))
+        if not context.allow_undeclared:
+            issues.append(
+                ValueIssue(path, "undeclared_path", "Path is not declared by the descriptor")
+            )
         return issues
     if isinstance(value, TemplateRef):
         issues.append(
@@ -298,9 +302,14 @@ def _validate_object(
         child = node.children.get(key) if node.children else None
         if child is None:
             if node.additional_children is None:
-                issues.append(
-                    ValueIssue(child_path, "undeclared_field", f"Field {key!r} is not declared")
-                )
+                if not context.allow_undeclared:
+                    issues.append(
+                        ValueIssue(
+                            child_path,
+                            "undeclared_field",
+                            f"Field {key!r} is not declared",
+                        )
+                    )
                 continue
             if node.key_enum and key not in node.key_enum:
                 issues.append(
@@ -479,12 +488,23 @@ def value_matches_node(value: Any, node: Node) -> bool:
     return not validate_value(value, node, node.path or "", context)
 
 
-def validate_document(value: Any, node: Node, *, limits: Limits | None = None) -> list[ValueIssue]:
+def validate_document(
+    value: Any,
+    node: Node,
+    *,
+    limits: Limits | None = None,
+    unknown_nodes: str = "reject",
+) -> list[ValueIssue]:
     """Validate a whole candidate configuration; limits first."""
+    if unknown_nodes not in ("reject", "drop", "keep"):
+        raise ValueError(f"unknown_nodes must be reject, drop or keep, got {unknown_nodes!r}")
     limits = limits or DEFAULT_LIMITS
     issues = check_limits(value, limits)
     if issues:
         return issues
-    context = ValidationContext(limits=limits)
+    context = ValidationContext(
+        limits=limits,
+        allow_undeclared=unknown_nodes == "keep",
+    )
     issues.extend(validate_value(value, node, "", context))
     return issues

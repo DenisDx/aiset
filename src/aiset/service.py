@@ -47,6 +47,7 @@ from .errors import (
     ValidationError,
 )
 from .jsonsrc import Document, escape
+from .merge import ImportResult, merge_import
 from .pointer import format_pointer, parse_pointer
 from .resolver import MISSING, Resolver, build_effective, effective_at, is_missing
 from .store import CommitReport, Settings, Store, decode, encode, revision_of_bytes
@@ -272,6 +273,7 @@ class SetResult:
     issues: list[ValueIssue] = dataclasses.field(default_factory=list)
     detail: str = ""
     commit_report: dict[str, Any] | None = None
+    import_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -294,6 +296,46 @@ class SetResult:
             out["detail"] = self.detail
         if self.commit_report is not None:
             out["commit_report"] = self.commit_report
+        if self.import_report is not None:
+            out["import"] = self.import_report
+        return out
+
+
+@dataclass
+class ImportReview:
+    """A non-writing import preview bound to revisions and import policy."""
+
+    document: str
+    valid: bool
+    revision: str
+    descriptor_revision: str
+    candidate_revision: str
+    policy_digest: str
+    changed_paths: list[str]
+    dropped_undeclared: list[str]
+    kept_undeclared: list[str]
+    filled_from_host: list[str]
+    filled_from_default: list[str]
+    issues: list[ValueIssue] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the pointer-only preview contract."""
+        out = {
+            "ok": True,
+            "document": self.document,
+            "valid": self.valid,
+            "revision": self.revision,
+            "descriptor_revision": self.descriptor_revision,
+            "candidate_revision": self.candidate_revision,
+            "policy_digest": self.policy_digest,
+            "changed_paths": list(self.changed_paths),
+            "dropped_undeclared": list(self.dropped_undeclared),
+            "kept_undeclared": list(self.kept_undeclared),
+            "filled_from_host": list(self.filled_from_host),
+            "filled_from_default": list(self.filled_from_default),
+        }
+        if self.issues:
+            out["issues"] = [issue.to_dict() for issue in self.issues]
         return out
 
 
@@ -570,7 +612,12 @@ class Service:
         )
 
     def validate_document(
-        self, document_id: str, source: str, *, principal: Principal
+        self,
+        document_id: str,
+        source: str,
+        *,
+        principal: Principal,
+        unknown_nodes: str = "reject",
     ) -> ValidateResult:
         """Validate a candidate document source against its descriptor.
 
@@ -596,7 +643,9 @@ class Service:
                 revision=revision,
                 descriptor_revision=registration.descriptor.revision,
             )
-        issues = self._validate_stored(registration, stored, candidate)
+        issues = self._validate_stored(
+            registration, stored, candidate, unknown_nodes=unknown_nodes
+        )
         return ValidateResult(
             document=document_id,
             valid=not any(issue.severity == "error" for issue in issues),
@@ -604,6 +653,124 @@ class Service:
             issues=issues,
             revision=revision,
             descriptor_revision=registration.descriptor.revision,
+        )
+
+    def review_import(
+        self,
+        document_id: str,
+        source: str,
+        *,
+        expected_revision: str | None,
+        expected_descriptor_revision: str | None,
+        principal: Principal,
+        load_preference: str = "loaded",
+        array_mode: str = "replace",
+        preserve_local_secrets: bool = True,
+        unknown_nodes: str = "reject",
+        fill_missing: dict[str, str] | None = None,
+    ) -> ImportReview:
+        """Preview a whole-document import without changing state."""
+        self._require(principal, "settings_write")
+        state = self._state(document_id)
+        self._check_revisions(state, expected_revision, expected_descriptor_revision)
+        candidate_text, imported, issues = self._prepare_import(
+            state,
+            source,
+            principal=principal,
+            load_preference=load_preference,
+            array_mode=array_mode,
+            preserve_local_secrets=preserve_local_secrets,
+            unknown_nodes=unknown_nodes,
+            fill_missing=fill_missing,
+        )
+        candidate = Document(candidate_text, origin=state.registration.store.path.name)
+        self._authorize_candidate(state, state.document, candidate, principal)
+        return ImportReview(
+            document=document_id,
+            valid=not any(issue.severity == "error" for issue in issues),
+            revision=state.revision,
+            descriptor_revision=state.registration.descriptor.revision,
+            candidate_revision=revision_of_bytes(candidate_text.encode("utf-8")),
+            policy_digest=imported.policy_digest,
+            changed_paths=_candidate_changed_paths(state.document, candidate),
+            dropped_undeclared=list(imported.dropped_undeclared),
+            kept_undeclared=list(imported.kept_undeclared),
+            filled_from_host=list(imported.filled_from_host),
+            filled_from_default=list(imported.filled_from_default),
+            issues=issues,
+        )
+
+    def import_document(
+        self,
+        document_id: str,
+        source: str,
+        *,
+        expected_revision: str | None,
+        expected_descriptor_revision: str | None,
+        principal: Principal,
+        load_preference: str = "loaded",
+        array_mode: str = "replace",
+        preserve_local_secrets: bool = True,
+        unknown_nodes: str = "reject",
+        fill_missing: dict[str, str] | None = None,
+        review_digest: str | None = None,
+    ) -> SetResult:
+        """Validate and atomically commit a source-preserving document import."""
+        self._require(principal, "settings_write")
+        state = self._state(document_id)
+        self._check_revisions(state, expected_revision, expected_descriptor_revision)
+        candidate_text, imported, issues = self._prepare_import(
+            state,
+            source,
+            principal=principal,
+            load_preference=load_preference,
+            array_mode=array_mode,
+            preserve_local_secrets=preserve_local_secrets,
+            unknown_nodes=unknown_nodes,
+            fill_missing=fill_missing,
+        )
+        if review_digest is not None and review_digest != imported.policy_digest:
+            raise RevisionConflict("Import review policy does not match this confirmation")
+        errors = [issue for issue in issues if issue.severity == "error"]
+        if errors:
+            raise ValidationError(
+                "Imported configuration is invalid",
+                issues=[issue.to_dict() for issue in errors],
+            )
+        candidate = Document(candidate_text, origin=state.registration.store.path.name)
+        self._authorize_candidate(state, state.document, candidate, principal)
+        changed_paths = _candidate_changed_paths(state.document, candidate)
+        self._probe(state, candidate_text, changed_paths)
+        new_state, report = self._commit_candidate(
+            state, candidate_text, principal, unknown_nodes=unknown_nodes
+        )
+        application_state = self._apply_change(state, new_state, changed_paths)
+        self._notify(state, new_state, changed_paths, application_state)
+        self._audit(
+            "import",
+            {
+                "document": document_id,
+                "revision": new_state.revision,
+                "paths": changed_paths,
+                "policy_digest": imported.policy_digest,
+            },
+        )
+        return SetResult(
+            document=document_id,
+            stored=True,
+            revision=new_state.revision,
+            descriptor_revision=state.registration.descriptor.revision,
+            application_state=application_state,
+            active_revision=new_state.active_revision,
+            changed_paths=changed_paths,
+            commit_report=report.to_dict(),
+            import_report={
+                "policy_digest": imported.policy_digest,
+                "dropped_undeclared": list(imported.dropped_undeclared),
+                "kept_undeclared": list(imported.kept_undeclared),
+                "filled_from_host": list(imported.filled_from_host),
+                "filled_from_default": list(imported.filled_from_default),
+            },
         )
 
     def set(
@@ -964,6 +1131,65 @@ class Service:
         issues.extend(self._validate_stored(registration, stored, candidate))
         return text, issues
 
+    def _prepare_import(
+        self,
+        state: DocumentState,
+        source: str,
+        *,
+        principal: Principal,
+        load_preference: str,
+        array_mode: str,
+        preserve_local_secrets: bool,
+        unknown_nodes: str,
+        fill_missing: dict[str, str] | None,
+    ) -> tuple[str, ImportResult, list[ValueIssue]]:
+        """Build and validate a source-preserving import candidate."""
+        registration = state.registration
+        try:
+            incoming = Document(source, origin="<import>")
+            loaded = incoming.stored_value(incoming.root)
+        except AisetError as exc:
+            raise ValidationError(
+                "Imported source is invalid",
+                issues=[ValueIssue("", "parse", str(exc)).to_dict()],
+            ) from exc
+        imported = merge_import(
+            loaded,
+            state.stored,
+            registration.descriptor.root,
+            load_preference=load_preference,
+            array_mode=array_mode,
+            preserve_local_secrets=preserve_local_secrets,
+            can_import_secret=principal.has("settings_edit_secret"),
+            unknown_nodes=unknown_nodes,
+            fill_missing=fill_missing,
+        )
+        candidate_text = _sync_import_source(
+            source,
+            state.text,
+            imported.value,
+            fill_missing or {},
+            imported,
+        )
+        try:
+            candidate = Document(candidate_text, origin=registration.store.path.name)
+            stored = candidate.stored_value(candidate.root)
+        except AisetError as exc:
+            return state.text, imported, [ValueIssue("", "parse", str(exc))]
+        limit_issues = check_limits(stored, self.settings.limits)
+        if limit_issues:
+            return candidate_text, imported, limit_issues
+        return (
+            candidate_text,
+            imported,
+            self._validate_stored(
+                registration,
+                stored,
+                candidate,
+                unknown_nodes=unknown_nodes,
+            ),
+        )
+
     def _check_operation(
         self,
         state: DocumentState,
@@ -1096,7 +1322,12 @@ class Service:
 
     # -- candidate pipeline ----------------------------------------------
     def _commit_candidate(
-        self, state: DocumentState, text: str, principal: Principal
+        self,
+        state: DocumentState,
+        text: str,
+        principal: Principal,
+        *,
+        unknown_nodes: str = "reject",
     ) -> tuple[DocumentState, CommitReport]:
         """Check and persist the candidate source, returning its adopted state and receipt."""
         store = state.registration.store
@@ -1108,7 +1339,12 @@ class Service:
                     detail=f"disk={revision} client={state.revision}",
                 )
             payload = encode(text, data.startswith(codecs.BOM_UTF8))
-            self._revalidate_locked(state, Document(text, origin=store.path.name), principal)
+            self._revalidate_locked(
+                state,
+                Document(text, origin=store.path.name),
+                principal,
+                unknown_nodes=unknown_nodes,
+            )
             report = store.write_locked(payload, audit=self._audit)
             if not report.committed:
                 raise StorageError("The document could not be persisted", detail=report.detail)
@@ -1146,7 +1382,12 @@ class Service:
         return candidate_text, issues
 
     def _validate_stored(
-        self, registration: DocumentRegistration, stored: Any, candidate: Document
+        self,
+        registration: DocumentRegistration,
+        stored: Any,
+        candidate: Document,
+        *,
+        unknown_nodes: str = "reject",
     ) -> list[ValueIssue]:
         """Resolve and validate a stored tree, attaching source positions."""
         issues: list[ValueIssue] = []
@@ -1156,7 +1397,12 @@ class Service:
         issues.extend(resolve_issues)
         if not any(issue.severity == "error" for issue in issues):
             issues.extend(
-                validate_document(effective, registration.descriptor.root, limits=self.settings.limits)
+                validate_document(
+                    effective,
+                    registration.descriptor.root,
+                    limits=self.settings.limits,
+                    unknown_nodes=unknown_nodes,
+                )
             )
         for issue in issues:
             if issue.line is None:
@@ -1165,7 +1411,12 @@ class Service:
         return issues
 
     def _revalidate_locked(
-        self, state: DocumentState, candidate: Document, principal: Principal
+        self,
+        state: DocumentState,
+        candidate: Document,
+        principal: Principal,
+        *,
+        unknown_nodes: str = "reject",
     ) -> None:
         """Under the lock, reparse and revalidate the exact candidate (SPEC.md 8.1)."""
         stored = candidate.stored_value(candidate.root)
@@ -1174,7 +1425,9 @@ class Service:
             raise ValidationError(
                 "Candidate configuration is invalid", issues=[issue.to_dict() for issue in limit_issues]
             )
-        issues = self._validate_stored(state.registration, stored, candidate)
+        issues = self._validate_stored(
+            state.registration, stored, candidate, unknown_nodes=unknown_nodes
+        )
         errors = [issue for issue in issues if issue.severity == "error"]
         if errors:
             raise ValidationError(
@@ -1975,6 +2228,95 @@ def _lookup_stored(stored: Any, path: str) -> Any:
 
 def _dump_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _sync_import_source(
+    loaded_source: str,
+    existing_source: str,
+    desired: Any,
+    fill_missing: dict[str, str],
+    imported: ImportResult,
+) -> str:
+    """Project a merged import value onto the incoming CST without reserializing it."""
+    loaded_document = Document(loaded_source, origin="<import>")
+    existing_document = Document(existing_source, origin="<stored>")
+
+    def sync(text: str, path: str) -> str:
+        document = Document(text, origin="<import-candidate>")
+        current_node = document.find(path)
+        current = (
+            document.stored_value(current_node)
+            if current_node is not None
+            else MISSING
+        )
+        target = _lookup_stored(desired, path)
+        if _import_same(current, target):
+            return text
+        if isinstance(current, dict) and isinstance(target, dict):
+            for key in target:
+                child_path = f"{path}/{escape(str(key))}"
+                text = sync(text, child_path)
+            for key in sorted(
+                (key for key in current if key not in target),
+                key=len,
+                reverse=True,
+            ):
+                text = Document(text).apply_remove(f"{path}/{escape(str(key))}")
+            return text
+        fragment = _import_fragment(
+            path,
+            target,
+            loaded_document,
+            existing_document,
+            fill_missing,
+            imported.provenance,
+        )
+        if path == "":
+            return fragment
+        return Document(text).apply_set(path, fragment)
+
+    return sync(loaded_source, "")
+
+
+def _import_fragment(
+    path: str,
+    desired: Any,
+    loaded: Document,
+    existing: Document,
+    fill_missing: dict[str, str],
+    provenance: dict[str, dict[str, str]],
+) -> str:
+    """Choose an exact source fragment for one imported subtree."""
+    if path in fill_missing:
+        return fill_missing[path]
+    if provenance.get(path, {}).get("kind") == "existing":
+        node = existing.find(path)
+        if node is not None and _import_same(existing.stored_value(node), desired):
+            return existing.source_of(node)
+    loaded_node = loaded.find(path)
+    if loaded_node is not None and _import_same(loaded.stored_value(loaded_node), desired):
+        return loaded.source_of(loaded_node)
+    existing_node = existing.find(path)
+    if existing_node is not None and _import_same(existing.stored_value(existing_node), desired):
+        return existing.source_of(existing_node)
+    return _dump_value(desired)
+
+
+def _import_same(left: Any, right: Any) -> bool:
+    """Compare imported values without treating booleans as integers."""
+    if left is MISSING or right is MISSING:
+        return left is right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _import_same(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _import_same(a, b) for a, b in zip(left, right)
+        )
+    return left == right
 
 
 def _prefixes(pointer: str) -> list[str]:

@@ -39,6 +39,26 @@ def revisions(service, principal):
     return loaded.revision, loaded.descriptor_revision
 
 
+def _import_service(tmp_path):
+    """Register a compact descriptor for whole-document import tests."""
+    path = tmp_path / "import.json5"
+    path.write_text(
+        '// existing header\r\n{name: "old", token: "local", count: 9}\r\n',
+        encoding="utf-8",
+    )
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'name:{type:"string",required:true},'
+        'token:{type:"string",secret:true},'
+        'count:{type:"int",default:1},'
+        'optional:{type:"string"}'
+        '}}}'
+    )
+    service = Service()
+    service.register("import", path, descriptor)
+    return service, path
+
+
 # -- loading ---------------------------------------------------------------
 
 
@@ -53,6 +73,104 @@ def test_load_returns_revision_and_effective_snapshot(service, principal):
 def test_load_reports_unknown_document(service, principal):
     with pytest.raises(NotFound):
         service.load("nope", principal=principal)
+
+
+def test_review_and_confirm_import_are_bound_and_source_preserving(tmp_path):
+    import_service, path = _import_service(tmp_path)
+    principal = Principal.demo()
+    revisions = import_service.load("import", principal=principal)
+    incoming = (
+        "// incoming header\r\n"
+        "{\r\n"
+        '  name: "new", // retained\r\n'
+        '  foreign: "not-to-store"\r\n'
+        "}\r\n"
+    )
+    fill_missing = {"/optional": '"host"'}
+    review = import_service.review_import(
+        "import",
+        incoming,
+        expected_revision=revisions.revision,
+        expected_descriptor_revision=revisions.descriptor_revision,
+        principal=principal,
+        unknown_nodes="drop",
+        fill_missing=fill_missing,
+    )
+    assert review.valid
+    assert review.dropped_undeclared == ["/foreign"]
+    assert review.filled_from_host == ["/optional"]
+    assert review.filled_from_default == ["/count"]
+    assert path.read_bytes().startswith(b"// existing header")
+
+    before = path.read_bytes()
+    with pytest.raises(RevisionConflict):
+        import_service.import_document(
+            "import",
+            incoming,
+            expected_revision=revisions.revision,
+            expected_descriptor_revision=revisions.descriptor_revision,
+            principal=principal,
+            unknown_nodes="keep",
+            fill_missing=fill_missing,
+            review_digest=review.policy_digest,
+        )
+    assert path.read_bytes() == before
+
+    result = import_service.import_document(
+        "import",
+        incoming,
+        expected_revision=revisions.revision,
+        expected_descriptor_revision=revisions.descriptor_revision,
+        principal=principal,
+        unknown_nodes="drop",
+        fill_missing=fill_missing,
+        review_digest=review.policy_digest,
+    )
+    stored = path.read_bytes()
+    text = stored.decode("utf-8")
+    assert result.import_report["dropped_undeclared"] == ["/foreign"]
+    assert stored.startswith(b"// incoming header\r\n")
+    assert 'name: "new", // retained' in text
+    assert 'token: "local"' in text
+    assert "count: 1" in text
+    assert 'optional: "host"' in text
+    assert "not-to-store" not in text
+
+
+def test_import_keep_only_waives_undeclared_validation(tmp_path):
+    import_service, path = _import_service(tmp_path)
+    principal = Principal.demo()
+    loaded = import_service.load("import", principal=principal)
+    incoming = '{name: 7, future: {token: "opaque"}}'
+    review = import_service.review_import(
+        "import",
+        incoming,
+        expected_revision=loaded.revision,
+        expected_descriptor_revision=loaded.descriptor_revision,
+        principal=principal,
+        unknown_nodes="keep",
+    )
+    assert not review.valid
+    assert {issue.rule for issue in review.issues} == {"type"}
+    valid = import_service.review_import(
+        "import",
+        '{name: "new", future: {token: "opaque"}}',
+        expected_revision=loaded.revision,
+        expected_descriptor_revision=loaded.descriptor_revision,
+        principal=principal,
+        unknown_nodes="keep",
+    )
+    assert valid.valid and valid.kept_undeclared == ["/future"]
+    with pytest.raises(ValidationError):
+        import_service.import_document(
+            "import",
+            incoming,
+            expected_revision=loaded.revision,
+            expected_descriptor_revision=loaded.descriptor_revision,
+            principal=principal,
+            unknown_nodes="keep",
+        )
+    assert path.read_text(encoding="utf-8").startswith("// existing header")
 
 
 # -- reading ---------------------------------------------------------------

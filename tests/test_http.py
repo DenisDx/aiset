@@ -113,6 +113,29 @@ def test_document_validate_route(client):
     assert any(issue["path"] == "/not_declared" for issue in payload["issues"])
 
 
+def test_document_import_review_and_confirmation_routes(client, service):
+    principal = Principal.demo()
+    source_revision, descriptor_revision = revision_pair(service, principal)
+    request = {
+        "document": "demo",
+        "source": "{enabled: false, future: 1}",
+        "expected_revision": source_revision,
+        "expected_descriptor_revision": descriptor_revision,
+        "unknown_nodes": "keep",
+    }
+    status, review = client.post(
+        "/api/settings/document/import/review", request
+    )
+    assert status == 200 and review["valid"]
+    assert review["kept_undeclared"] == ["/future"]
+    status, confirmed = client.post(
+        "/api/settings/document/import/confirm",
+        {**request, "review_digest": review["policy_digest"]},
+    )
+    assert status == 200 and confirmed["stored"] is True
+    assert confirmed["import"]["kept_undeclared"] == ["/future"]
+
+
 def test_list_documents(client):
     status, payload = client.get("/api/settings/documents")
     assert status == 200 and payload["documents"] == ["demo"]

@@ -10,9 +10,17 @@ import pytest
 
 from aiset.cli import main
 from aiset.config_obj import Config, Origin, place_mount, resolve_mount, split_mount
-from aiset.errors import AisetError, BadRequest, DescriptorError
+from aiset.errors import (
+    AisetError,
+    BadRequest,
+    DescriptorError,
+    Forbidden,
+    MergeError,
+    SecretAccessDenied,
+)
 from aiset.merge import merge, merge_import
 from aiset.service import Principal
+from aiset.validator import validate_document
 from tests.conftest import DEMO_CONFIG, DEMO_DESCRIPTOR
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +172,126 @@ def test_secret_preserving_import_is_separate_from_pure_merge():
         can_import_secret=True,
     )
     assert authorized.value["token"] == "import-only"
+
+
+def _import_root():
+    """Compile the common descriptor for import-policy tests."""
+    from aiset.descriptor import compile_descriptor
+
+    return compile_descriptor(
+        """{descriptor_version:"1.0",root:{type:"object",children:{
+          name:{type:"string",required:true},
+          count:{type:"int",default:1},
+          fixed:{type:"string",const:"fixed"},
+          protected:{type:"object",read_only:true,children:{known:{type:"int"}}},
+          token:{type:"string",secret:true}
+        }}}"""
+    ).root
+
+
+def test_import_policy_defaults_preserve_the_legacy_result_shape():
+    loaded = {"name": "new", "foreign": {"value": "sensitive"}}
+    result = merge_import(loaded, {"name": "old"}, _import_root())
+    assert result.value == loaded
+    assert result.to_dict() == {
+        "value": loaded,
+        "provenance": {
+            "/name": {"kind": "loaded"},
+            "/foreign/value": {"kind": "loaded"},
+        },
+    }
+
+
+def test_import_can_drop_unknown_nodes_from_both_layers_without_values_in_reports():
+    result = merge_import(
+        {"name": "new", "foreign": {"value": "incoming-secret"}},
+        {"name": "old", "legacy": "stored-secret"},
+        _import_root(),
+        unknown_nodes="drop",
+    )
+    assert result.value == {"name": "new"}
+    assert result.dropped_undeclared == ("/foreign", "/legacy")
+    assert "incoming-secret" not in repr(result.to_dict())
+    assert "stored-secret" not in repr(result.to_dict())
+
+
+def test_import_can_keep_unknown_nodes_while_other_validation_rules_still_run():
+    root = _import_root()
+    value = {"name": 3, "foreign": "kept"}
+    result = merge_import(value, {}, root, unknown_nodes="keep")
+    assert result.kept_undeclared == ("/foreign",)
+    assert validate_document(result.value, root, unknown_nodes="keep")[0].path == "/name"
+    assert {issue.rule for issue in validate_document(result.value, root)} == {
+        "type",
+        "undeclared_field",
+    }
+
+
+def test_import_fill_missing_prefers_host_values_then_materializes_defaults():
+    root = _import_root()
+    result = merge_import(
+        {"name": "present"},
+        {},
+        root,
+        fill_missing={},
+    )
+    assert result.value == {"name": "present", "count": 1}
+    assert result.filled_from_host == ()
+    assert result.filled_from_default == ("/count",)
+
+    overridden = merge_import(
+        {},
+        {},
+        root,
+        fill_missing={"/name": '"host"', "/count": "7"},
+    )
+    assert overridden.value["name"] == "host"
+    assert overridden.value["count"] == 7
+    assert overridden.filled_from_host == ("/count", "/name")
+    assert overridden.filled_from_default == ()
+
+
+def test_import_fill_missing_reports_structure_errors_before_syntax_errors():
+    root = _import_root()
+    with pytest.raises(MergeError, match="not declared"):
+        merge_import({}, {}, root, fill_missing={"/foreign": "["})
+    with pytest.raises(MergeError, match="already exists"):
+        merge_import({"name": "present"}, {}, root, fill_missing={"/name": "["})
+    with pytest.raises(MergeError, match="parent"):
+        merge_import(
+            {},
+            {},
+            root,
+            fill_missing={"/protected/known": "3"},
+        )
+    with pytest.raises(MergeError, match="valid JSON5"):
+        merge_import({}, {}, root, fill_missing={"/name": "["})
+
+
+def test_import_policies_preserve_read_only_const_and_secret_boundaries():
+    root = _import_root()
+    with pytest.raises(Forbidden):
+        merge_import({}, {}, root, fill_missing={"/fixed": '"other"'})
+    with pytest.raises(SecretAccessDenied):
+        merge_import({}, {}, root, fill_missing={"/token": '"new"'})
+    with pytest.raises(Forbidden):
+        merge_import(
+            {"name": "new"},
+            {"name": "old", "protected": {"foreign": 1}},
+            root,
+            unknown_nodes="drop",
+        )
+
+
+def test_import_policy_digest_changes_with_policy_and_exact_fill_text():
+    root = _import_root()
+    baseline = merge_import({}, {}, root, fill_missing={"/name": '"host"'})
+    changed_spacing = merge_import({}, {}, root, fill_missing={"/name": '"host" '})
+    changed_policy = merge_import(
+        {}, {}, root, unknown_nodes="keep", fill_missing={"/name": '"host"'}
+    )
+    assert baseline.policy_digest != changed_spacing.policy_digest
+    assert baseline.policy_digest != changed_policy.policy_digest
 
 
 def test_merge_returns_a_new_value_in_both_modes():

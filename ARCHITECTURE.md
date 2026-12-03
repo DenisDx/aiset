@@ -44,7 +44,8 @@ transports only translate.
 - **`validator`** — validates stored values against a compiled `Node`, including
   unions, regex limits, and secret markers. It returns structured `ValueIssue`s,
   never raises for ordinary invalid values. Structural array uniqueness uses an
-  indexed key and does not grow quadratically.
+  indexed key and does not grow quadratically. Explicit import mode can waive
+  only undeclared-node issues after retaining a pointer-only policy report.
 - **`resolver`** — resolves `${VAR}` / `${VAR:-default}` templates and produces
   the effective configuration from stored values, defaults, and environment
   data. Provenance stays separate from the stored document.
@@ -58,7 +59,9 @@ transports only translate.
   host-facing `Config` object with its mount grammar. `config_obj` keeps origin
   metadata for values assembled from several files. Merge supports explicit
   array modes; the secret-preserving import pass is a separate descriptor-aware
-  transform. A Config keeps its editable base distinct from its mounted view.
+  transform with reject/drop/keep handling for undeclared nodes and explicit
+  missing-value/default filling. A Config keeps its editable base distinct from
+  its mounted view.
 - **`store`** — durable file access: revision hashing, locking, backups, last
   known good (LKG) handling, external-edit detection, and byte-exact writes. It
   never interprets configuration content.
@@ -126,14 +129,19 @@ Principal flows:
    unchanged; the host can still recover through the LKG path.
    Authorization walks the actual before/after diff, including created and
    removed descendants, rather than recomputing policy per operation shape.
-5. **Effective configuration.** Stored values plus environment data and
+5. **Whole-document import.** Incoming source is parsed into a CST, merged with
+   the stored value under the optional import policies, and projected back
+   through localized CST splices. Review produces only pointer lists and a
+   policy digest. Confirmation repeats CAS, boundary and validation checks,
+   then uses the same atomic commit and callback pipeline as an edit.
+6. **Effective configuration.** Stored values plus environment data and
    defaults produce the effective view. Resolution reports provenance separately
    and never writes resolved secrets.
-6. **Browser editing.** The page loads the bundled assets and a tree snapshot.
+7. **Browser editing.** The page loads the bundled assets and a tree snapshot.
    User actions stage `set` or `operations` calls with the revisions from the
    snapshot; the response refreshes the snapshot or reports issues. Search and
    reveal are browser-only.
-7. **Failure handling.** Parse and validation problems are returned as issues;
+8. **Failure handling.** Parse and validation problems are returned as issues;
    revision conflicts and permission failures are stable-coded errors. A failed
    external edit leaves the LKG selectable. The doctor can diagnose and repair
    the mechanically fixable part, writing only a fully valid result. Recovery

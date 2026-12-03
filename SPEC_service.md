@@ -551,13 +551,55 @@ result = aiset.merge_import(
     loaded, existing, descriptor.root, *,
     load_preference="loaded", array_mode="replace",
     preserve_local_secrets=True, can_import_secret=False,
+    unknown_nodes="reject", fill_missing=None,
 )
 ```
 
 `result.value` is the imported value and `result.provenance` records element
 sources. Existing local secrets survive by default. Import-only secrets are
-omitted unless `can_import_secret` is true. A host validates the result through
-the normal service boundary; diagnostics never carry imported secret values.
+omitted unless `can_import_secret` is true. `unknown_nodes` defaults to strict
+`"reject"`; `"drop"` removes undeclared nodes from both layers and reports their
+pointers, while `"keep"` retains them and waives only undeclared-node validation.
+Other validation and authorization rules remain active.
+
+When `fill_missing` is a mapping, every entry is a JSON Pointer to JSON5 value
+text. For absent declared nodes, host entries take priority and are followed by
+declared defaults; present nodes are never overwritten. Pointer, parent and
+boundary errors are reported before value-text syntax errors. The result reports
+`dropped_undeclared`, `kept_undeclared`, `filled_from_host` and
+`filled_from_default` as pointer-only lists. Its `policy_digest` binds
+`unknown_nodes` and the exact `fill_missing` content for review confirmation.
+Diagnostics never carry dropped, kept or imported values.
+
+The service supplies source-preserving whole-document review and commit:
+
+```python
+review = service.review_import(
+    document_id, source, expected_revision=revision,
+    expected_descriptor_revision=descriptor_revision, principal=principal,
+    unknown_nodes="reject", fill_missing=None,
+)
+result = service.import_document(
+    document_id, source, expected_revision=revision,
+    expected_descriptor_revision=descriptor_revision, principal=principal,
+    unknown_nodes="reject", fill_missing=None,
+    review_digest=review.policy_digest,
+)
+```
+
+Review writes nothing. Confirmation checks the digest, repeats validation and
+CAS checks, and commits exactly once through the ordinary callbacks, application
+policy and authorization pipeline. The initial source is the incoming JSON5
+CST, so untouched comments, line endings and formatting survive; fragments
+copied from existing source are also preserved. Read-only, `const` and secret
+boundaries are unchanged.
+
+| Method | Route | Body additions | Result |
+|---|---|---|---|
+| POST | `{base}/document/import/review` | `document`, `source`, revisions, optional import policies | pointer-only `ImportReview` |
+| POST | `{base}/document/import/confirm` | review body plus `review_digest` | ordinary write result plus `import` pointers |
+
+`POST {base}/document/import` is the direct (unreviewed) convenience form.
 
 ## 15. Config object API
 

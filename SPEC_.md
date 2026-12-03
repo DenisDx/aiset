@@ -552,3 +552,19 @@ relied on parser-accepted missing commas now fail with a positioned
 `PARSE_ERROR`; nested object replacements preserve owned comment bytes or refuse
 with `COMMENT_PRESERVATION_CONFLICT`.
 Reference: `proposal_1.md` P1.
+
+## Optional import policies
+
+Affected: SPEC.md 10.1 merge/import and the whole-document import service.
+Approval: project owner assigned implementation of
+`local_proposal_aiset_python2.md` on 2026-12-03.
+State: implemented
+Change: `merge_import` keeps strict `unknown_nodes="reject"` by default, with
+optional `"drop"` and `"keep"` policies. Reports expose pointers only. When
+`fill_missing` is supplied, absent declared nodes may be filled by explicit
+host JSON5 text or otherwise by declared defaults; present nodes cannot be
+overridden. Read-only, `const`, secret, CAS, permission and all-or-nothing
+commit boundaries remain in force. Whole-document service review and
+confirmation are bound by a digest of the exact policy and preserve untouched
+JSON5 source.
+Reference: `local_proposal_aiset_python2.md` F5-F6; `SPEC_service.md` section 14.

@@ -102,13 +102,40 @@ element union with `array_mode="both"` or `array_mode="object"`:
 ```python
 merge([{"id": 1}, 2], [{"id": "1"}, 3], array_mode="both")
 merge_import(loaded, existing, descriptor.root,
-             preserve_local_secrets=True, can_import_secret=False)
+             preserve_local_secrets=True, can_import_secret=False,
+             unknown_nodes="drop", fill_missing={"/mode": '"safe"'})
 ```
 
 `merge_import` is a separate descriptor-aware pass: it preserves existing local
 secrets by default and reports provenance, without exposing secret values in
-diagnostics. Invalid merge options remain catchable as `ValueError` while also
+diagnostics. `unknown_nodes` accepts `reject` (the compatible default), `drop`
+or `keep`; `fill_missing` accepts JSON Pointer to JSON5-text mappings and, when
+supplied, materializes remaining descriptor defaults explicitly. Reports list
+only pointers. Invalid options remain catchable as `ValueError` while also
 carrying the transport error code `BAD_REQUEST`.
+
+Whole-document service imports provide a non-writing review followed by a
+policy-bound confirmation:
+
+```python
+review = service.review_import(
+    "main", source, expected_revision=loaded.revision,
+    expected_descriptor_revision=loaded.descriptor_revision,
+    principal=principal, unknown_nodes="drop",
+    fill_missing={"/server/port": "8383"},
+)
+service.import_document(
+    "main", source, expected_revision=loaded.revision,
+    expected_descriptor_revision=loaded.descriptor_revision,
+    principal=principal, unknown_nodes="drop",
+    fill_missing={"/server/port": "8383"},
+    review_digest=review.policy_digest,
+)
+```
+
+The HTTP equivalents are `/document/import/review` and
+`/document/import/confirm`. Confirmation retains the incoming source's
+comments and formatting and performs the normal all-or-nothing commit.
 
 The HTTP adapter is a dependency-free WSGI application, so a host can mount it
 inside its own authenticated server, and the demo serves the same app:

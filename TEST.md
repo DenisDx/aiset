@@ -16,12 +16,12 @@
 | `tests/test_resolver.py` | POSIX `:-`, compound/malformed nested references, conversion order, no structural injection, governed keys, defaults and contributor provenance. |
 | `tests/test_validator.py` | Exact types, constraints, unions, required/dynamic keys and indexed structural `unique_items`. |
 | `tests/test_store.py` | Revisions, sidecar lock, atomic writes/create, commit reports, backup order, recovery/rollback faulting, conflict copies and UTF-8 durability. |
-| `tests/test_service.py` | Authorized read projections, mutation diff policy, create, recovery/LKG, subscriptions, callbacks, revisions and rollback. |
-| `tests/test_http.py` | Route parity, status mapping, conditional create, merge modes, static frontend/assets and sanitized internal errors. |
+| `tests/test_service.py` | Authorized read projections, mutation diff policy, create, recovery/LKG, subscriptions, callbacks, revisions, rollback and source-preserving whole-document import review/confirmation. |
+| `tests/test_http.py` | Route parity, status mapping, conditional create, merge/import review and confirmation routes, static frontend/assets and sanitized internal errors. |
 | `tests/test_tree_and_operations.py` | Tree permissions/capabilities/locales, aggregate secret projection, actual-candidate operations, dynamic/escaped keys, atomic all-or-nothing batches and union shapes. |
 | `tests/test_ui_assets.py` | Shipped assets: node syntax check, a headless smoke test of the public tree API with a DOM stub, Python-side fragment helpers, packaging. |
 | `demo2/tests/test_app.py` | Host startup, `.env` handling, launcher seeding without overwrite, host routes, lifecycle buttons, live bind-failure, and the assistant against a local fake provider (tool loop, staging, timeouts, malformed responses, secret exclusion). |
-| `tests/test_cli_and_demo.py` | Merge/import contracts, bound mounted Config lifecycle, CLI validation, demo seeding and end-to-end UI/API. |
+| `tests/test_cli_and_demo.py` | Merge/import contracts, unknown-node and fill-missing policies, bound mounted Config lifecycle, CLI validation, demo seeding and end-to-end UI/API. |
 
 ## Descriptor diagnostics
 

@@ -270,7 +270,48 @@ def _handle_api(
         source = payload.get("source")
         if not isinstance(source, str):
             raise BadRequest("'source' must be a string")
-        result = service.validate_document(_one(payload, "document"), source, principal=principal)
+        result = service.validate_document(
+            _one(payload, "document"),
+            source,
+            principal=principal,
+            unknown_nodes=payload.get("unknown_nodes", "reject"),
+        )
+        return _json(start_response, 200, result.to_dict())
+
+    if method == "POST" and route in (
+        "/document/import/review",
+        "/document/import/confirm",
+        "/document/import",
+    ):
+        payload = _body(request, service)
+        source = payload.get("source")
+        if not isinstance(source, str):
+            raise BadRequest("'source' must be a string")
+        common = {
+            "expected_revision": payload.get("expected_revision"),
+            "expected_descriptor_revision": payload.get(
+                "expected_descriptor_revision"
+            ),
+            "principal": principal,
+            "load_preference": payload.get("load_preference", "loaded"),
+            "array_mode": payload.get("array_mode", "replace"),
+            "preserve_local_secrets": payload.get(
+                "preserve_local_secrets", True
+            ),
+            "unknown_nodes": payload.get("unknown_nodes", "reject"),
+            "fill_missing": payload.get("fill_missing"),
+        }
+        if route.endswith("/review"):
+            result = service.review_import(
+                _one(payload, "document"), source, **common
+            )
+        else:
+            result = service.import_document(
+                _one(payload, "document"),
+                source,
+                review_digest=payload.get("review_digest"),
+                **common,
+            )
         return _json(start_response, 200, result.to_dict())
 
     if method == "POST" and route == "/document/create":
