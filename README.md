@@ -134,6 +134,23 @@ opaque HTTP routes. A host principal resolver is mandatory; the JSON `source`
 field contains base64-encoded bytes. See [SPEC_service.md](SPEC_service.md)
 for routes and error semantics.
 
+For JSON5 layers, `LayeredService` accepts a host-provided `LayerStore` and a
+`SourceService`. Register explicit published, private and server-key JSON
+Pointer boundaries. The host supplies consistent snapshots and atomically
+checks all three revisions when replacing one layer. The service provides
+tenant-specific descriptor, effective and tree projections, source access and
+single-layer edits. Pass it as `layered_service` to either HTTP adapter with an
+authenticated principal resolver. The browser editor opts in with
+`layered: true` and, for an administrator, an explicit `tenantId`.
+
+The tree is a composed view, not an original file. Edit templates in the
+individual layer source; synthetic template-derived tree values are read-only.
+Private nodes are hidden from ordinary users. Server keys require an explicit
+administrator confirmation; the redacted source is read-only. The host must
+classify every private and server-generated key, enforce quotas and backups,
+and filter any notifications it generates. See
+[SPEC_service.md](SPEC_service.md) for limitations and contracts.
+
 For layer imports, arrays are still replaced by default. Opt into the stable
 element union with `array_mode="both"` or `array_mode="object"`:
 

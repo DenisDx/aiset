@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable, MutableMapping
 
 from .errors import BadRequest, PayloadTooLarge
 from .httpd import _build_dispatcher, _Request, _json
-from .hosted import HostedService
+from .hosted import HostedService, LayeredService
 from .service import Principal, Service
 
 Scope = MutableMapping[str, Any]
@@ -124,6 +124,7 @@ def create_asgi_app(
     static_map: dict[str, str] | None = None,
     public_documents: bool = False,
     hosted_service: HostedService | None = None,
+    layered_service: LayeredService | None = None,
 ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the ASGI application for one service.
 
@@ -136,7 +137,10 @@ def create_asgi_app(
     dispatcher runs in a worker thread, where an unawaited coroutine would be
     discarded and the request would silently fall back to `Principal.demo()`.
     """
-    if hosted_service is not None and principal_resolver is None and principal_from_scope is None:
+    if (
+        (hosted_service is not None or layered_service is not None)
+        and principal_resolver is None and principal_from_scope is None
+    ):
         raise ValueError("A principal resolver is required for hosted documents")
 
     def resolve_principal(request: _Request) -> Principal:
@@ -144,7 +148,7 @@ def create_asgi_app(
             return request.principal
         if principal_resolver is not None:
             return principal_resolver(request.environ if request.environ is not None else {})
-        if hosted_service is not None:
+        if hosted_service is not None or layered_service is not None:
             return Principal(id="anonymous", permissions=frozenset())
         return Principal.demo()
 
@@ -166,6 +170,7 @@ def create_asgi_app(
         static_map=static_map,
         public_documents=public_documents,
         hosted_service=hosted_service,
+        layered_service=layered_service,
     )
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:

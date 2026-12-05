@@ -199,6 +199,8 @@
     this.host = host;
     this.document = options.document;
     this.apiBase = options.apiBase || "/api/settings";
+    this.layered = options.layered === true;
+    this.tenantId = options.tenantId || "";
     this.view = options.view || "source";
     this.locale = options.locale || "";
     this.lifecycle = options.lifecycle || [];
@@ -289,6 +291,12 @@
 
     this.pendingNode = element("div", { class: "aiset-tree-pending" });
     this.host.appendChild(this.toolbar);
+    if (this.layered) {
+      this.composedNote = element("div", { role: "note", hidden: true });
+      this.sourcePane = element("div", { hidden: true });
+      this.host.appendChild(this.composedNote);
+      this.host.appendChild(this.sourcePane);
+    }
     this.host.appendChild(this.topbar);
     this.host.appendChild(this.treeNode);
     this.host.appendChild(this.pendingNode);
@@ -307,6 +315,16 @@
     this.toolbar.appendChild(this.applyButton);
     this.toolbar.appendChild(this.reloadButton);
     this.toolbar.appendChild(this.revertButton);
+    if (this.layered) {
+      ["user", "published", "private"].forEach(function (layer) {
+        var button = element("button", {
+          type: "button", class: "aiset-tree-button", text: layer + " source",
+          hidden: true, onclick: function () { self._loadLayerSource(layer, false); }
+        });
+        button.dataset.layer = layer;
+        self.toolbar.appendChild(button);
+      });
+    }
     if (this.viewButtons) {
       this.expandButton = this._viewButton("Expand all", "Expand every section of the tree", function () { self.expandAll(); });
       this.collapseButton = this._viewButton("Collapse all", "Collapse every section; the document root stays open", function () { self.collapseAll(); });
@@ -848,14 +866,24 @@
       this.stageOperations([], "user");
     }
     this._setStatus("pending", "Loading configuration...");
-    var query = "/tree?document=" + encodeURIComponent(this.document) +
+    var query = (this.layered ? "/layered/tree" : "/tree") + "?document=" + encodeURIComponent(this.document) +
                 "&view=" + encodeURIComponent(this.view);
     if (this.locale) { query += "&locale=" + encodeURIComponent(this.locale); }
+    if (this.layered && this.tenantId) { query += "&tenant_id=" + encodeURIComponent(this.tenantId); }
     return request(this.apiBase, "GET", query)
       .then(function (tree) {
         self.tree = tree;
         self.revision = tree.revision;
         self.descriptorRevision = tree.descriptor_revision;
+        if (self.layered) {
+          self.composedNote.textContent = tree.warning || "This is a composed view, not an exact source file.";
+          self.composedNote.hidden = false;
+          self.sourcePane.innerHTML = "";
+          self.sourcePane.hidden = true;
+          Array.prototype.forEach.call(self.toolbar.querySelectorAll("[data-layer]"), function (button) {
+            button.hidden = !Object.prototype.hasOwnProperty.call(tree.layer_revisions || {}, button.dataset.layer);
+          });
+        }
         self._expandDefault();
         self.hiddenTemplate = {};
         self.unionShape = {};
@@ -876,6 +904,80 @@
         self._setIssues(error.issues);
         throw error;
       });
+  };
+
+  TreeEditor.prototype._loadLayerSource = function (layer, reveal) {
+    var self = this;
+    if (reveal && !global.confirm(
+      "Server-generated keys will be disclosed in this browser. Continue?"
+    )) { return Promise.resolve(null); }
+    var payload = { document: this.document, layer: layer };
+    if (this.tenantId) { payload.tenant_id = this.tenantId; }
+    var requestPromise;
+    if (reveal) {
+      payload.confirm_keys = true;
+      requestPromise = request(this.apiBase, "POST", "/layered/source/reveal", payload);
+    } else {
+      var query = "?document=" + encodeURIComponent(this.document) + "&layer=" + encodeURIComponent(layer);
+      if (this.tenantId) { query += "&tenant_id=" + encodeURIComponent(this.tenantId); }
+      requestPromise = request(this.apiBase, "GET", "/layered/source" + query);
+    }
+    return requestPromise.then(function (result) {
+      self.sourcePane.innerHTML = "";
+      self.sourcePane.hidden = false;
+      self.sourcePane.appendChild(element("div", {
+        text: result.redacted ? "Redacted source (read-only)" : layer + " source"
+      }));
+      if (result.read_only) {
+        self.sourcePane.appendChild(element("pre", { text: result.source }));
+      } else {
+        var editor = element("textarea", { "aria-label": layer + " layer source", spellcheck: "false" });
+        editor.value = result.source;
+        self.sourcePane.appendChild(editor);
+        self.sourcePane.appendChild(element("button", {
+          type: "button", class: "aiset-tree-button", text: "Save layer source",
+          onclick: function () { self._saveLayerSource(layer, editor.value, result.revision, reveal); }
+        }));
+      }
+      if (result.redacted) {
+        self.sourcePane.appendChild(element("button", {
+          type: "button", class: "aiset-tree-button", text: "Show server keys",
+          onclick: function () { self._loadLayerSource(layer, true); }
+        }));
+      }
+      self.sourcePane.appendChild(element("button", {
+        type: "button", class: "aiset-tree-button", text: "Close",
+        onclick: function () { self.sourcePane.innerHTML = ""; self.sourcePane.hidden = true; }
+      }));
+      return result;
+    }).catch(function (error) {
+      self._setStatus("error", "Source could not be loaded: " + error.message);
+      throw error;
+    });
+  };
+
+  TreeEditor.prototype._saveLayerSource = function (layer, source, revision, confirmed) {
+    var self = this;
+    if (this.pending.length) {
+      this._setStatus("error", "Apply or revert staged changes before saving a layer source.");
+      return Promise.resolve(null);
+    }
+    var body = {
+      document: this.document, layer: layer, source: source,
+      expected_revision: revision, expected_descriptor_revision: this.descriptorRevision,
+      confirm_keys: confirmed === true
+    };
+    if (this.tenantId) { body.tenant_id = this.tenantId; }
+    this._setStatus("pending", "Saving layer source...");
+    return request(this.apiBase, "POST", "/layered/source", body).then(function (result) {
+      self._setStatus("ok", "Layer source stored.");
+      return result;
+    }, function (error) {
+      self._setStatus("error", "Source save failed: " + error.message);
+      throw error;
+    }).then(function (result) {
+      return self.reload().then(function () { return result; });
+    });
   };
 
   TreeEditor.prototype._expandDefault = function () {
@@ -1048,7 +1150,7 @@
     var self = this;
     if (!this.pending.length) { return Promise.resolve({ valid: true, issues: [] }); }
     this._setStatus("pending", "Validating " + this.pending.length + " staged change(s)...");
-    return request(this.apiBase, "POST", "/operations/validate", this._envelope()).then(function (result) {
+    return request(this.apiBase, "POST", this.layered ? "/layered/operations/validate" : "/operations/validate", this._envelope()).then(function (result) {
       self._setIssues(result.issues);
       self._setStatus(result.valid ? "ok" : "error",
         result.valid ? "All staged changes are valid." : "Staged changes are invalid; nothing was written.");
@@ -1070,7 +1172,7 @@
       self.busy = true;
       self._setControlsDisabled(true);
       self._setStatus("pending", "Applying...");
-      return request(self.apiBase, "POST", "/operations", self._envelope()).then(function (applied) {
+      return request(self.apiBase, "POST", self.layered ? "/layered/operations" : "/operations", self._envelope()).then(function (applied) {
         self.busy = false;
         self._setControlsDisabled(false);
         self.revision = applied.revision;
@@ -1093,13 +1195,31 @@
     });
   };
 
-  TreeEditor.prototype._envelope = function () {
-    return {
+  TreeEditor.prototype._envelope = function (operations) {
+    var self = this;
+    operations = operations || this.getPendingOperations();
+    var revision = this.revision;
+    if (this.layered) {
+      operations = operations.map(function (operation) {
+        var node = self._find(operation.path || "");
+        var path = operation.path || "";
+        while ((!node || !node.layer) && path.indexOf("/") >= 0) {
+          path = path.slice(0, path.lastIndexOf("/"));
+          node = self._find(path);
+        }
+        return Object.assign({}, operation, { layer: node && node.layer });
+      });
+      var layer = operations.length && operations[0].layer;
+      revision = (this.tree.layer_revisions || {})[layer] || revision;
+    }
+    var envelope = {
       document: this.document,
-      operations: this.getPendingOperations(),
-      expected_revision: this.revision,
+      operations: operations,
+      expected_revision: revision,
       expected_descriptor_revision: this.descriptorRevision
     };
+    if (this.layered && this.tenantId) { envelope.tenant_id = this.tenantId; }
+    return envelope;
   };
 
   TreeEditor.prototype._setControlsDisabled = function (disabled) {
@@ -2245,12 +2365,8 @@
     var self = this;
     var operation = { op: "set", path: node.path, value_text: text };
     this._setStatus("pending", "Checking the raw source of " + (node.path || "root") + "...");
-    return request(this.apiBase, "POST", "/operations/validate", {
-      document: this.document,
-      operations: [operation],
-      expected_revision: this.revision,
-      expected_descriptor_revision: this.descriptorRevision
-    }).then(function (result) {
+    return request(this.apiBase, "POST", this.layered ? "/layered/operations/validate" : "/operations/validate",
+      this._envelope([operation])).then(function (result) {
       self._setIssues(result.issues);
       if (!result.valid) {
         self._setStatus("error", "Nothing was staged: the fragment is not a valid value for " +

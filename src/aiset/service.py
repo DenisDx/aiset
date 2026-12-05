@@ -1080,29 +1080,29 @@ class Service:
                 before = Document(text, origin=registration.store.path.name)
                 if op == "set":
                     value = operation.get("value_text")
-                    self._check_operation(state, before, target, "set", value, principal)
+                    self._check_operation(registration.descriptor, before, target, "set", value, principal)
                     candidate_text = before.apply_set(target, value)
                 elif op == "add":
                     value = operation.get("value_text")
-                    self._check_operation(state, before, target, "add", value, principal)
+                    self._check_operation(registration.descriptor, before, target, "add", value, principal)
                     candidate_text = before.apply_add(target, value)
                 elif op == "remove":
-                    self._check_operation(state, before, target, "remove", None, principal)
+                    self._check_operation(registration.descriptor, before, target, "remove", None, principal)
                     candidate_text = before.apply_remove(target)
                 elif op == "drop":
                     # The doctor's operation: remove a key the descriptor does not
                     # declare. `remove` cannot do this because it resolves the node
                     # first and answers NotFound for exactly the keys we want gone.
-                    self._check_operation(state, before, target, "drop", None, principal)
+                    self._check_operation(registration.descriptor, before, target, "drop", None, principal)
                     candidate_text = before.apply_remove(target)
                 elif op == "move":
                     source = str(operation.get("from") or "")
-                    self._check_operation(state, before, source, "move", None, principal)
-                    self._check_operation(state, before, target, "move_index", None, principal)
+                    self._check_operation(registration.descriptor, before, source, "move", None, principal)
+                    self._check_operation(registration.descriptor, before, target, "move_index", None, principal)
                     candidate_text = before.apply_move(source, target)
                 elif op == "rename":
                     new_key = operation.get("to")
-                    self._check_operation(state, before, target, "rename", new_key, principal)
+                    self._check_operation(registration.descriptor, before, target, "rename", new_key, principal)
                     candidate_text = before.apply_rename(
                         target, "" if new_key is None else str(new_key)
                     )
@@ -1192,9 +1192,9 @@ class Service:
             ),
         )
 
+    @staticmethod
     def _check_operation(
-        self,
-        state: DocumentState,
+        descriptor: CompiledDescriptor,
         document: Document,
         pointer: str,
         op: str,
@@ -1219,7 +1219,7 @@ class Service:
             token = tokens[-1]
         else:
             parent_pointer, token = "", ""
-        parent_node = self._node_for(state.registration, parent_pointer, required=False) if parent_pointer else state.registration.descriptor.root
+        parent_node = node_at(descriptor, parent_pointer) if parent_pointer else descriptor.root
         if parent_node is None:
             raise NotFound(f"Path {pointer!r} is not declared by the descriptor")
         if parent_node.type == "union":
@@ -1245,7 +1245,7 @@ class Service:
         if op == "rename":
             if parent_node.type != "object":
                 raise BadRequest("Only object keys can be renamed")
-            old_node = self._node_for(state.registration, pointer, required=False)
+            old_node = node_at(descriptor, pointer)
             if old_node is None:
                 raise NotFound(f"Path {pointer!r} is not declared by the descriptor")
             if old_node.required:
@@ -1270,7 +1270,7 @@ class Service:
                     raise BadRequest(f"Key {new_key!r} does not match key_pattern")
             return
         if op == "drop":
-            declared = self._node_for(state.registration, pointer, required=False)
+            declared = node_at(descriptor, pointer)
             if declared is not None:
                 raise BadRequest(
                     f"Path {pointer!r} is declared; use remove, not drop"
@@ -1281,17 +1281,17 @@ class Service:
                 options = parent_node.option_nodes or []
                 if any(option.read_only or option.const is not None for option in options):
                     raise Forbidden(f"Path {parent_pointer!r} contains a read-only shape")
-                if self._subtree_has_secret(parent_node) and not principal.has("settings_edit_secret"):
+                if Service._subtree_has_secret(parent_node) and not principal.has("settings_edit_secret"):
                     raise SecretAccessDenied(f"Path {parent_pointer!r} is a secret subtree")
                 return
             if parent_node.type != "object":
                 raise BadRequest(f"Cannot drop a key from {parent_node.type} at {pointer!r}")
             if parent_node.read_only:
                 raise Forbidden(f"Path {parent_pointer!r} is read-only")
-            if self._subtree_has_secret(parent_node) and not principal.has("settings_edit_secret"):
+            if Service._subtree_has_secret(parent_node) and not principal.has("settings_edit_secret"):
                 raise SecretAccessDenied(f"Path {parent_pointer!r} is a secret subtree")
             return
-        node = self._node_for(state.registration, pointer, required=False)
+        node = node_at(descriptor, pointer)
         if node is None and parent_node.type == "array" and parent_node.option_nodes:
             # An item beyond the declared options still has a permitted shape.
             node = parent_node.option_nodes[0]
@@ -1756,19 +1756,21 @@ class Service:
             return None
         return node
 
-    def _subtree_has_secret(self, node: Node | None) -> bool:
+    @staticmethod
+    def _subtree_has_secret(node: Node | None) -> bool:
+        """Return whether a descriptor subtree contains a secret node."""
         if node is None:
             return False
         if node.secret:
             return True
         for child in (node.children or {}).values():
-            if self._subtree_has_secret(child):
+            if Service._subtree_has_secret(child):
                 return True
-        if node.additional_children is not None and self._subtree_has_secret(node.additional_children):
+        if node.additional_children is not None and Service._subtree_has_secret(node.additional_children):
             return True
-        if node.option_nodes and any(self._subtree_has_secret(option) for option in node.option_nodes):
+        if node.option_nodes and any(Service._subtree_has_secret(option) for option in node.option_nodes):
             return True
-        return node.item_node is not None and self._subtree_has_secret(node.item_node)
+        return node.item_node is not None and Service._subtree_has_secret(node.item_node)
 
     def _require_secret_subtree(self, node: Node | None, principal: Principal, path: str) -> None:
         """A fragment containing an inaccessible secret is denied, never redacted."""
@@ -2131,6 +2133,7 @@ def _authorize_source_candidate(
     principal: Principal,
     *,
     strict_read_only: bool = False,
+    writable_read_only: Sequence[str] = (),
 ) -> None:
     """Authorize all changed source paths against the descriptor and principal."""
     for path in _candidate_changed_paths(before, after):
@@ -2142,7 +2145,22 @@ def _authorize_source_candidate(
         if node.secret and not principal.has("settings_edit_secret"):
             raise SecretAccessDenied(f"Path {path!r} is a secret subtree")
         if node.read_only and (strict_read_only or old is not None):
-            raise Forbidden(f"Path {path!r} is read-only")
+            permitted = any(
+                path == allowed or path.startswith(allowed + "/")
+                for allowed in writable_read_only
+            )
+            if permitted:
+                for prefix in _prefixes(path):
+                    prefix_node = node_at(descriptor, prefix)
+                    if (
+                        prefix_node is not None
+                        and prefix_node.raw.get("read_only") is True
+                        and prefix not in writable_read_only
+                    ):
+                        permitted = False
+                        break
+            if not permitted:
+                raise Forbidden(f"Path {path!r} is read-only")
         if node.const is not None and old is not None:
             raise Forbidden(f"Path {path!r} has a fixed value")
         parent_path = format_pointer(parse_pointer(path)[:-1])
@@ -2306,13 +2324,14 @@ class SourceService:
         return candidate.text
 
     def _edit_candidate(
-        self, source: str, path: str, value_text: str, principal: Principal
+        self, source: str, path: str, value_text: str, principal: Principal,
+        *, writable_read_only: Sequence[str] = (), permission: str = "settings_write",
     ) -> Document:
         """Authorize and return a source-preserving JSON5 candidate."""
         if principal is None:
             raise Unauthorized("A principal is required")
-        if not principal.has("settings_write"):
-            raise Forbidden(f"Principal {principal.id!r} lacks settings_write")
+        if not principal.has(permission):
+            raise Forbidden(f"Principal {principal.id!r} lacks {permission}")
         if not path:
             raise Forbidden("The root pointer is read-only")
         if node_at(self.descriptor, path) is None:
@@ -2320,7 +2339,8 @@ class SourceService:
         before = self._document(source)
         candidate = self._document(before.apply_set(path, value_text))
         _authorize_source_candidate(
-            self.descriptor, before, candidate, principal, strict_read_only=True
+            self.descriptor, before, candidate, principal, strict_read_only=True,
+            writable_read_only=writable_read_only,
         )
         return candidate
 

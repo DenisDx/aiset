@@ -10,18 +10,52 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Protocol
 
-from .descriptor import Node, array_item_node
-from .jsonsrc import ArrayNode, ObjectNode, TemplateNode
+from .descriptor import CompiledDescriptor, Node, array_item_node
+from .jsonsrc import ArrayNode, Document, ObjectNode, TemplateNode
 from .pointer import unescape_token
-from .resolver import MISSING, effective_at
-from .service import DocumentRegistration, DocumentState
+from .resolver import MISSING, Resolver, effective_at
 from .validator import Limits, ValidationContext, validate_value
 
 _DECORATION = re.compile(r"[-=_*~.\s]+")
 # "// -- section ---" structures the file but explains nothing about a value.
 _SECTION_RULE = re.compile(r"^[-=~*_]{2,}\s")
+
+
+class TreeRegistration(Protocol):
+    """The descriptor, identity and resolver needed to render a tree."""
+
+    @property
+    def document_id(self) -> str: ...
+
+    @property
+    def descriptor(self) -> CompiledDescriptor: ...
+
+    @property
+    def resolver(self) -> Resolver: ...
+
+
+class TreeState(Protocol):
+    """The source and metadata needed to build a single tree snapshot."""
+
+    @property
+    def registration(self) -> TreeRegistration: ...
+
+    @property
+    def document(self) -> Document: ...
+
+    @property
+    def revision(self) -> str: ...
+
+    @property
+    def invalid_on_disk(self) -> bool: ...
+
+    @property
+    def loaded_from(self) -> str: ...
+
+    @property
+    def provenance(self) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -57,7 +91,7 @@ class Capabilities:
 
 
 def build_tree(
-    state: DocumentState,
+    state: TreeState,
     path: str = "",
     *,
     view: str = "source",
@@ -68,7 +102,7 @@ def build_tree(
 ) -> dict[str, Any]:
     """Build the tree payload for one revision of one document."""
     limits = limits or Limits()
-    registration: DocumentRegistration = state.registration
+    registration = state.registration
     root = state.document.find(path)
     node = _node_at(registration, path)
     builder = _TreeBuilder(
@@ -94,7 +128,7 @@ def build_tree(
 class _TreeBuilder:
     def __init__(
         self,
-        state: DocumentState,
+        state: TreeState,
         view: str,
         can_read_secret: bool,
         limits: Limits,
@@ -445,7 +479,7 @@ def _parent_allows_removal(parent: Node | None, child: Node, token: str) -> bool
     return parent.additional_children is not None
 
 
-def _hooks_unsupported(registration: DocumentRegistration, path: str) -> bool:
+def _hooks_unsupported(registration: TreeRegistration, path: str) -> bool:
     """True when the node or an ancestor carries descriptor hook bindings.
 
     Hook bindings are recognized but not executed in this build, and a write
@@ -473,7 +507,7 @@ def _matched_option(value: Any, node: Node, path: str, limits: Limits) -> int | 
     return None
 
 
-def _kind_of(registration: DocumentRegistration, node: Node | None, path: str) -> str:
+def _kind_of(registration: TreeRegistration, node: Node | None, path: str) -> str:
     """Shape of one node: an array, one of its items, a dynamic key or a leaf.
 
     An item is recognised by its parent rather than by its own type: a string
@@ -506,7 +540,7 @@ def _escape(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
 
-def _node_at(registration: DocumentRegistration, path: str) -> Node | None:
+def _node_at(registration: TreeRegistration, path: str) -> Node | None:
     from .descriptor import node_at
 
     return node_at(registration.descriptor, path)

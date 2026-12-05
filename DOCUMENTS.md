@@ -15,6 +15,8 @@ every document and what it is responsible for, per the agent workflow in
 | [IMPLEMENTATION_LOG.md](IMPLEMENTATION_LOG.md) | Implementation plan and work log: phases, completion marks, decisions and deviations. |
 | [ROADMAP.md](ROADMAP.md) | Deferred work and directions that are not current assignments: specification-deferred milestones and host-side follow-ups. |
 | [proposal_1.md](proposal_1.md) | Remaining Python audit findings and interoperability decisions, consolidated from both Python notes handoffs and checked against the implementation. |
+| [proposal_aiset_flutter_update1.md](proposal_aiset_flutter_update1.md) | Semantic handoff of the extension contracts for the Dart implementation. |
+| [spec_aiset_extensions.md](spec_aiset_extensions.md) | Requested Python and Flutter extensions and clarified host and security decisions. |
 | [proposal_improvement8.md](proposal_improvement8.md) | Defects and feature requests found by the `aiset-flutter` implementation, including localized `description`/`title`. Status lives in the proposal. |
 | [proposal_improvement7.md](proposal_improvement7.md) | Union object/array alternatives: the alternative's children are a structure, synthetic fields compose one value, and choosing the matching shape replaces nothing. |
 | [proposal_improvement6.md](proposal_improvement6.md) | Union editing: a placeholder keeps the shape chooser, `matched_option` is inferred from the source value, and alternatives carry distinct labels. |

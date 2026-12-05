@@ -1263,6 +1263,71 @@ def test_tree_editor_public_api(node, tmp_path):
     assert "UI smoke OK" in result.stdout
 
 
+def test_layered_editor_confirms_keys_and_routes_layer_revisions(node, tmp_path):
+    """The layered UI warns before disclosure and submits the selected layer revision."""
+    script = tmp_path / "layered.js"
+    script.write_text(
+        SMOKE.split("const calls = [];")[0] + r"""
+const calls = [];
+TREE.composed = true;
+TREE.warning = "Composed view, not an exact source file";
+TREE.layer_revisions = {user:"u1", published:"p1", private:"s1"};
+TREE.node.children[0].children[0].layer = "published";
+global.fetch = (url, options) => {
+  calls.push({url, method: options.method, body: options.body});
+  let payload = {ok:true, valid:true, issues:[], revision:"p1", stored:false};
+  if (url.indexOf("/layered/tree") >= 0) { payload = TREE; }
+  if (url.indexOf("/layered/source") >= 0 && options.method === "GET" && url.indexOf("layer=user") >= 0) {
+    payload = {ok:true, redacted:false, read_only:false, source:"// user\n{}", revision:"u1"};
+  } else if (url.indexOf("/layered/source") >= 0 && (options.method === "GET" || url.indexOf("/reveal") >= 0)) {
+    payload = {ok:true, redacted:url.indexOf("/reveal") < 0, read_only:true,
+      source:url.indexOf("/reveal") < 0 ? "REDACTED" : "private-value"};
+  }
+  return Promise.resolve({ok:true, json:() => Promise.resolve(payload)});
+};
+eval(fs.readFileSync(process.argv[2], "utf8"));
+eval(fs.readFileSync(process.argv[3], "utf8"));
+const editor = window.aiset.mountTree(stubElement(),
+  {document:"shared", layered:true, tenantId:"alice"});
+function check(value, message) { if (!value) { throw new Error(message); } }
+editor.ready.then(async () => {
+  check(editor.composedNote.textContent.indexOf("Composed") >= 0, "missing composed warning");
+  await editor._loadLayerSource("private", false);
+  check(calls[calls.length - 1].method === "GET", "redacted source must use GET");
+  const before = calls.length;
+  window.confirm = () => false;
+  await editor._loadLayerSource("private", true);
+  check(calls.length === before, "cancelling must not request the keys");
+  window.confirm = () => true;
+  await editor._loadLayerSource("private", true);
+  const reveal = calls[calls.length - 1];
+  check(reveal.url.indexOf("/layered/source/reveal") >= 0, "missing reveal endpoint");
+  check(JSON.parse(reveal.body).confirm_keys === true, "missing explicit confirmation");
+  await editor._loadLayerSource("user", false);
+  await editor._saveLayerSource("user", "// new\n{}", "u1", false);
+  const saved = calls.find(call => call.url.endsWith("/layered/source") && call.method === "POST");
+  check(JSON.parse(saved.body).source === "// new\n{}", "source was not sent exactly");
+  check(JSON.parse(saved.body).expected_revision === "u1", "source revision was not sent");
+  editor.stageOperations([{op:"set", path:"/server/enabled", value_text:"false"}], "user");
+  const stagedCalls = calls.length;
+  await editor._saveLayerSource("user", "{}", "u1", false);
+  check(calls.length === stagedCalls, "source save discarded staged operations");
+  await editor.validatePending();
+  const validation = JSON.parse(calls[calls.length - 1].body);
+  check(validation.operations[0].layer === "published", "wrong routed layer");
+  check(validation.expected_revision === "p1", "wrong layer revision");
+  check(validation.tenant_id === "alice", "wrong tenant");
+}).catch(error => { console.error(error.stack); process.exit(1); });
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [node, str(script), str(ASSETS / "aiset.js"), str(ASSETS / "aiset-tree.js")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_include_assets_lists_every_shipped_asset():
     from aiset.assets import ASSET_NAMES, THEME_NAME
     from aiset.httpd import CONTENT_TYPES

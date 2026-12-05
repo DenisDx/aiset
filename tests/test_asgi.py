@@ -17,7 +17,7 @@ from aiset.asgi import build_environ, create_asgi_app
 from aiset.hosted import HostedService
 from aiset.httpd import create_app
 from aiset.service import Principal
-from tests.test_hosted import MemoryHost
+from tests.test_hosted import MemoryHost, _layer_service
 
 
 class AsgiClient:
@@ -152,6 +152,63 @@ def test_hosted_opaque_http_is_byte_exact_and_tenant_scoped(service):
         "/api/settings/document/opaque/create", {"document": "vault", "source": "not base64"}
     )
     assert status == 400 and error["error"]["code"] == "BAD_REQUEST"
+
+
+def test_layered_http_uses_principal_and_requires_explicit_key_confirmation(service):
+    """WSGI and ASGI share tenant isolation, redaction and no-store headers."""
+    layered, host, user, admin = _layer_service()
+    with pytest.raises(ValueError):
+        create_app(service, layered_service=layered)
+    with pytest.raises(ValueError):
+        create_asgi_app(service, layered_service=layered)
+    user_client = WsgiClient(create_app(
+        service, layered_service=layered, principal_resolver=lambda _: user
+    ))
+    admin_client = AsgiClient(create_asgi_app(
+        service, layered_service=layered, principal_from_scope=lambda _: admin
+    ))
+    status, tree = user_client.get("/api/settings/layered/tree", query="document=shared")
+    assert status == 200 and tree["composed"]
+    assert "private" not in json.dumps(tree)
+    status, denied = user_client.get(
+        "/api/settings/layered/source", query="document=shared&layer=private"
+    )
+    assert status == 403 and "secret" not in json.dumps(denied)
+    status, redacted, headers = admin_client.get(
+        "/api/settings/layered/source", query="document=shared&layer=private&tenant_id=alice"
+    )
+    assert status == 200 and redacted["read_only"]
+    assert "secret" not in redacted["source"] and headers["Cache-Control"] == "no-store"
+    request = {"document": "shared", "layer": "private", "tenant_id": "alice"}
+    status, _, _ = admin_client.post("/api/settings/layered/source/reveal", request)
+    assert status == 400
+    status, revealed, _ = admin_client.post(
+        "/api/settings/layered/source/reveal", {**request, "confirm_keys": True}
+    )
+    assert status == 200 and '"secret"' in revealed["source"]
+    status, saved, headers = admin_client.post("/api/settings/layered/source", {
+        **request, "source": '// private\n{private:{key:"updated"}}',
+        "confirm_keys": True, "expected_revision": revealed["revision"],
+        "expected_descriptor_revision": tree["descriptor_revision"],
+    })
+    assert status == 200 and saved["stored"] and headers["Cache-Control"] == "no-store"
+    assert host.docs["alice"].private.source.startswith(b"// private")
+    operation = {
+        "document": "shared",
+        "operations": [{"layer": "user", "op": "set", "path": "/local", "value_text": '"new"'}],
+        "expected_revision": tree["revision"],
+        "expected_descriptor_revision": tree["descriptor_revision"],
+    }
+    status, validated = user_client.post("/api/settings/layered/operations/validate", operation)
+    assert status == 200 and validated["valid"] and not validated["stored"]
+    assert host.writes == 1
+    status, applied = user_client.post("/api/settings/layered/operations", operation)
+    assert status == 200 and applied["stored"] and host.writes == 2
+    no_auth = AsgiClient(create_asgi_app(
+        service, layered_service=layered, principal_from_scope=lambda _: None
+    ))
+    status, _, _ = no_auth.get("/api/settings/layered/tree", query="document=shared")
+    assert status == 403
 
 
 def test_hosted_http_requires_authentication_and_does_not_fall_back_to_demo(service):

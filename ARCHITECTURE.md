@@ -74,8 +74,9 @@ transports only translate.
   layers before resolution and validation; its result can contain secrets and is
   not a client view. A layer edit validates the combined candidate; layer policy,
   persistence and concurrency remain the host's responsibility.
-- **`hosted`** — host-owned opaque byte documents with tenant-scoped access and
-  size checks. The host implements revision-checked writes, exclusive creation,
+- **`hosted`** — host-owned opaque bytes and layered JSON5, with tenant access,
+  explicit layer policy and client-safe projections. The host implements
+  consistent snapshots, atomic revision checks, exclusive opaque creation,
   backup retention and aggregate quota; no database driver is shipped.
 - **`httpd`**, **`asgi`** — adapters that turn HTTP requests into service calls
   and service results into the documented envelopes and status codes. They share
@@ -159,3 +160,10 @@ Principal flows:
    bytes, then `HostedService` selects the tenant and checks permissions and
    size. The host store performs the revision-checked write or exclusive create;
    the response re-encodes the untouched bytes and is not cacheable.
+10. **Host-owned layers.** `LayerStore` supplies a consistent snapshot of three
+    revisioned JSON5 sources. `LayeredService` merges and validates them, projects
+    values and descriptors for the principal, and builds a composed tree. A
+    single-layer edit is validated against that snapshot and the host atomically
+    checks all captured revisions before persistence. Original sources are read
+    separately, with explicit confirmation for server keys; host notifications
+    must apply equivalent privacy filtering.

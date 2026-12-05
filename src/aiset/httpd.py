@@ -21,7 +21,7 @@ from urllib.parse import parse_qs
 
 from . import __version__
 from .errors import AisetError, BadRequest, PayloadTooLarge
-from .hosted import HostedService, OpaqueResult
+from .hosted import HostedService, LayeredService, OpaqueResult
 from .merge import PREFERENCES, merge
 from .service import Principal, Service
 
@@ -56,6 +56,7 @@ def create_app(
     static_map: dict[str, str] | None = None,
     public_documents: bool = False,
     hosted_service: HostedService | None = None,
+    layered_service: LayeredService | None = None,
 ) -> Callable[[dict[str, Any], Callable[..., Any]], Iterable[bytes]]:
     """Build the WSGI application for one service.
 
@@ -67,7 +68,7 @@ def create_app(
     wants a public document list (a liveness probe, for example) opts in with
     `public_documents=True` rather than getting it by accident.
     """
-    if hosted_service is not None and principal_resolver is None:
+    if (hosted_service is not None or layered_service is not None) and principal_resolver is None:
         raise ValueError("A principal resolver is required for hosted documents")
     dispatch = _build_dispatcher(
         service,
@@ -78,6 +79,7 @@ def create_app(
         static_map=static_map,
         public_documents=public_documents,
         hosted_service=hosted_service,
+        layered_service=layered_service,
     )
 
     def app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
@@ -120,6 +122,7 @@ def _build_dispatcher(
     static_map: dict[str, str] | None = None,
     public_documents: bool = False,
     hosted_service: HostedService | None = None,
+    layered_service: LayeredService | None = None,
 ) -> Callable[[_Request, Callable[..., Any]], Iterable[bytes]]:
     """Route one normalized request; shared by every transport."""
     base = base.rstrip("/")
@@ -155,6 +158,7 @@ def _build_dispatcher(
                     resolve_principal(request),
                     public_documents=public_documents,
                     hosted_service=hosted_service,
+                    layered_service=layered_service,
                 )
             if static_root is not None or path.startswith("/assets/"):
                 return _static(start_response, static_root, path, asset_root, static_map or {})
@@ -211,8 +215,70 @@ def _handle_api(
     *,
     public_documents: bool = False,
     hosted_service: HostedService | None = None,
+    layered_service: LayeredService | None = None,
 ) -> Iterable[bytes]:
     query = parse_qs(request.query)
+
+    if route.startswith("/layered/"):
+        if layered_service is None:
+            raise AisetError("Unknown route", code="NOT_FOUND")
+        if method == "GET" and route in (
+            "/layered/descriptor", "/layered/load", "/layered/tree", "/layered/source"
+        ):
+            document, tenant_id = _opaque_identifiers(query)
+            if route == "/layered/descriptor":
+                result = layered_service.descriptor(document, principal=principal)
+            elif route == "/layered/load":
+                result = layered_service.load(document, principal=principal, tenant_id=tenant_id)
+            elif route == "/layered/tree":
+                result = layered_service.tree(document, principal=principal, tenant_id=tenant_id)
+            else:
+                result = layered_service.source(
+                    document, _one(query, "layer"), principal=principal, tenant_id=tenant_id
+                )
+            return _sensitive_json(start_response, 200, {"ok": True, **result})
+        if method == "POST" and route == "/layered/source/reveal":
+            payload = _body(request, service)
+            document, tenant_id = _opaque_identifiers(payload)
+            if payload.get("confirm_keys") is not True:
+                raise BadRequest("Explicit key disclosure confirmation is required")
+            result = layered_service.source(
+                document, payload.get("layer"), principal=principal,
+                tenant_id=tenant_id, confirm_keys=True,
+            )
+            return _sensitive_json(start_response, 200, {"ok": True, **result})
+        if method == "POST" and route == "/layered/source":
+            payload = _body(request, service)
+            document, tenant_id = _opaque_identifiers(payload)
+            result = layered_service.replace_source(
+                document, payload.get("layer"), payload.get("source"),
+                principal=principal, tenant_id=tenant_id,
+                expected_revision=payload.get("expected_revision"),
+                expected_descriptor_revision=payload.get("expected_descriptor_revision"),
+                confirm_keys=payload.get("confirm_keys", False),
+            )
+            return _sensitive_json(start_response, 200, {
+                "ok": True, "document": result.document, "layer": result.layer,
+                "revision": result.revision, "descriptor_revision": result.descriptor_revision,
+                "stored": result.stored,
+            })
+        if method == "POST" and route in ("/layered/operations", "/layered/operations/validate"):
+            payload = _body(request, service)
+            document, tenant_id = _opaque_identifiers(payload)
+            result = layered_service.apply_operations(
+                document, _operations(payload), principal=principal,
+                expected_revision=payload.get("expected_revision"),
+                expected_descriptor_revision=payload.get("expected_descriptor_revision"),
+                tenant_id=tenant_id, dry_run=route.endswith("/validate"),
+                confirm_keys=payload.get("confirm_keys", False),
+            )
+            return _sensitive_json(start_response, 200, {
+                "ok": True, "valid": True, "issues": [], "document": result.document,
+                "layer": result.layer, "revision": result.revision,
+                "descriptor_revision": result.descriptor_revision, "stored": result.stored,
+                "application": {"state": "unknown"},
+            })
+        raise AisetError("Unknown route", code="NOT_FOUND")
 
     if route in ("/document/opaque", "/document/opaque/create", "/document/opaque/capabilities"):
         if hosted_service is None:
@@ -519,7 +585,14 @@ def _opaque_json(
         "revision": result.revision,
         "validation_authority": result.validation_authority,
     }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return _sensitive_json(start_response, status, payload)
+
+
+def _sensitive_json(
+    start_response: Callable[..., Any], status: int, payload: dict[str, Any],
+) -> Iterable[bytes]:
+    """Return a JSON response that must not be cached."""
+    body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
     start_response(
         f"{status} {_reason(status)}",
         JSON_HEADERS + [("Cache-Control", "no-store"), ("Content-Length", str(len(body)))],

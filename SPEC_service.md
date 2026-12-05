@@ -138,6 +138,68 @@ responses include `source_encoding: "base64"`, `revision`, and
 aggregate quota. The regular HTTP request-body limit applies to the complete
 JSON request, including base64 expansion, independently of `max_bytes`.
 
+### 3c. Host-owned layered JSON5
+
+`LayeredService(store)` takes a `LayerStore`. `register(document_id, engine,
+published_paths=..., private_paths=..., key_paths=..., per_principal=True)`
+binds a `SourceService` and explicit canonical JSON Pointer policy boundaries.
+Published boundaries must be fixed object children and read-only in the source
+descriptor. Private and key paths traversing dynamic objects, arrays or unions
+are projected conservatively at the enclosing fixed boundary. The host must
+classify every private node and server-generated key; private source outside
+the registered private boundaries is rejected. Missing classification cannot
+be inferred from values. Tenants follow the opaque-service rules above.
+
+The store's `read_layers(document_id, tenant_id)` returns a consistent
+`LayerSnapshots(user, published, private)` of `HostSnapshot(bytes, revision)`.
+`write_layer(document_id, tenant_id, layer, source, expected_revisions=...)`
+atomically checks **all three** captured revisions and replaces only the named
+layer, returning its new revision. A stale captured revision must raise
+`RevisionConflict`; no write may occur. The host owns backups, quota and
+notifications. LayeredService does not emit events; hosts must filter their own
+events so private nodes, values and server keys are not disclosed.
+
+`descriptor`, `load` and `tree` return principal-specific projections. Published
+nodes are read-only for users; an administrator with write permission may edit
+them except explicitly read-only descendants. Private nodes require both
+`settings_admin` and `settings_read_secret`; server keys are hidden even in
+normal administrator views. `source(document_id, layer, ...)` returns a layer
+revision, source and `redacted`/`read_only` flags. A key-containing source is
+redacted by default and cannot be saved as an original. `confirm_keys=True`
+requires administrator and secret-read permissions and returns the original.
+
+`apply_operations` accepts a nonempty batch explicitly naming one layer;
+`replace_source` accepts one complete original source. Both require the selected
+layer revision and descriptor revision, validate the composed candidate and
+use host snapshot CAS. `apply_operations(..., dry_run=True)` validates without
+writing. Published/private edits require administrator permission; private
+edits require secret-edit permission. Key edits require explicit confirmation,
+administrator and secret read/edit permissions. `REDACTED`, including template
+fallbacks and resolved values in key fields, is rejected. Full-source
+replacement is refused when it contains inaccessible or unconfirmed protected
+data; use authorized path operations for other changes.
+
+With an authenticated `layered_service`, WSGI and ASGI expose these routes
+under the configured base path; sensitive success responses are `no-store`:
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/layered/descriptor`, `/layered/load`, `/layered/tree` | Project the descriptor, value or composed tree. |
+| GET | `/layered/source` | Read a layer, with server keys redacted. |
+| POST | `/layered/source/reveal` | Reveal an authorized original with `confirm_keys: true`. |
+| POST | `/layered/source` | Replace one source with both expected revisions. |
+| POST | `/layered/operations`, `/layered/operations/validate` | Apply or validate a single-layer batch. |
+
+Requests identify `document`, and where applicable `layer` and optional
+`tenant_id`. Operation entries contain `layer`, `op`, `path` and the normal
+operation fields. The tree marks itself composed, supplies layer revisions and
+is not an exact source. A host may mount the editor with `layered: true` and
+optional `tenantId`; its key-reveal button asks for confirmation first. Editing
+synthetic nodes derived from templates, or containing placeholder-like values,
+is disabled to avoid replacing the actual template with its effective value;
+use the original layer source instead. Saving a source requires staged tree
+changes to be applied or reverted first.
+
 ## 4. Revisions
 
 Revision channels:
