@@ -38,6 +38,7 @@ from .errors import (
     NoValidBackup,
     NotFound,
     PathError,
+    PayloadTooLarge,
     RevisionConflict,
     RevisionRequired,
     SecretAccessDenied,
@@ -47,7 +48,7 @@ from .errors import (
     ValidationError,
 )
 from .jsonsrc import Document, escape
-from .merge import ImportResult, merge_import
+from .merge import ImportResult, merge, merge_import
 from .pointer import format_pointer, parse_pointer
 from .resolver import MISSING, Resolver, build_effective, effective_at, is_missing
 from .store import CommitReport, Settings, Store, decode, encode, revision_of_bytes
@@ -77,6 +78,7 @@ class Principal:
 
     id: str
     permissions: frozenset[str] = frozenset(PERMISSIONS)
+    tenant_id: str | None = None
 
     @classmethod
     def demo(cls) -> "Principal":
@@ -1390,25 +1392,14 @@ class Service:
         unknown_nodes: str = "reject",
     ) -> list[ValueIssue]:
         """Resolve and validate a stored tree, attaching source positions."""
-        issues: list[ValueIssue] = []
-        effective, resolve_issues = build_effective(
-            stored, registration.descriptor.root, registration.resolver
+        return _validate_source_value(
+            registration.descriptor,
+            registration.resolver,
+            self.settings,
+            stored,
+            candidate,
+            unknown_nodes=unknown_nodes,
         )
-        issues.extend(resolve_issues)
-        if not any(issue.severity == "error" for issue in issues):
-            issues.extend(
-                validate_document(
-                    effective,
-                    registration.descriptor.root,
-                    limits=self.settings.limits,
-                    unknown_nodes=unknown_nodes,
-                )
-            )
-        for issue in issues:
-            if issue.line is None:
-                line, column = _locate(candidate, issue.path)
-                issue.line, issue.column = line, column
-        return issues
 
     def _revalidate_locked(
         self,
@@ -1864,36 +1855,7 @@ class Service:
         principal: Principal,
     ) -> None:
         """Authorize the actual before/after candidate, including removed nodes."""
-        paths = _candidate_changed_paths(before, after)
-        for path in paths:
-            old = before.find(path)
-            new = after.find(path)
-            node = self._node_for(state.registration, path, required=False)
-            if node is None:
-                continue
-            if node.secret and not principal.has("settings_edit_secret"):
-                raise SecretAccessDenied(f"Path {path!r} is a secret subtree")
-            if node.read_only and old is not None:
-                raise Forbidden(f"Path {path!r} is read-only")
-            if node.const is not None and old is not None:
-                raise Forbidden(f"Path {path!r} has a fixed value")
-            parent_path = format_pointer(parse_pointer(path)[:-1])
-            if (
-                node.required
-                and new is None
-                and after.find(parent_path) is not None
-            ):
-                raise Forbidden(f"Path {path!r} is required and cannot be removed")
-            for prefix in _prefixes(path):
-                prefix_node = self._node_for(
-                    state.registration, prefix, required=False
-                )
-                if prefix_node is not None and prefix_node.hooks:
-                    raise UnsupportedCapability(
-                        "Descriptor lifecycle hooks are recognized but not executed "
-                        "by this build",
-                        detail=f"first binding at {prefix}",
-                    )
+        _authorize_source_candidate(state.registration.descriptor, before, after, principal)
 
     def _batch_changed_paths(
         self, state: DocumentState, candidate_text: str, operations: Sequence[dict[str, Any]]
@@ -2160,6 +2122,207 @@ def _candidate_changed_paths(before: Document, after: Document) -> list[str]:
         elif before.source_of(old) != after.source_of(new):
             changed.append(path)
     return changed
+
+
+def _authorize_source_candidate(
+    descriptor: CompiledDescriptor,
+    before: Document,
+    after: Document,
+    principal: Principal,
+    *,
+    strict_read_only: bool = False,
+) -> None:
+    """Authorize all changed source paths against the descriptor and principal."""
+    for path in _candidate_changed_paths(before, after):
+        old = before.find(path)
+        new = after.find(path)
+        node = node_at(descriptor, path)
+        if node is None:
+            continue
+        if node.secret and not principal.has("settings_edit_secret"):
+            raise SecretAccessDenied(f"Path {path!r} is a secret subtree")
+        if node.read_only and (strict_read_only or old is not None):
+            raise Forbidden(f"Path {path!r} is read-only")
+        if node.const is not None and old is not None:
+            raise Forbidden(f"Path {path!r} has a fixed value")
+        parent_path = format_pointer(parse_pointer(path)[:-1])
+        if node.required and new is None and after.find(parent_path) is not None:
+            raise Forbidden(f"Path {path!r} is required and cannot be removed")
+        for prefix in _prefixes(path):
+            prefix_node = node_at(descriptor, prefix)
+            if prefix_node is not None and prefix_node.hooks:
+                raise UnsupportedCapability(
+                    "Descriptor lifecycle hooks are recognized but not executed "
+                    "by this build",
+                    detail=f"first binding at {prefix}",
+                )
+
+
+def _validate_source_value(
+    descriptor: CompiledDescriptor,
+    resolver: Resolver,
+    settings: Settings,
+    stored: Any,
+    document: Document,
+    *,
+    unknown_nodes: str = "reject",
+) -> list[ValueIssue]:
+    """Resolve and validate one parsed source, including issue positions."""
+    effective, issues = build_effective(stored, descriptor.root, resolver)
+    if not any(issue.severity == "error" for issue in issues):
+        issues.extend(
+            validate_document(
+                effective, descriptor.root, limits=settings.limits, unknown_nodes=unknown_nodes
+            )
+        )
+    for issue in issues:
+        if issue.line is None:
+            issue.line, issue.column = _locate(document, issue.path)
+    return issues
+
+
+class SourceService:
+    """Validate and edit JSON5 strings without accessing storage."""
+
+    def __init__(
+        self,
+        descriptor_source: str,
+        *,
+        resolver: Resolver | None = None,
+        settings: Settings | None = None,
+        typedef_sources: Sequence[str] = (),
+        fragments: Sequence[DescriptorFragment] = (),
+    ) -> None:
+        """Compile a descriptor and optional resolver for source-only operations."""
+        self.descriptor = compile_descriptor(
+            descriptor_source, typedef_sources=typedef_sources, fragments=fragments, strict=False
+        )
+        self.resolver = resolver or Resolver()
+        self.settings = settings or Settings()
+
+    def _document(self, source: str) -> Document:
+        """Parse a size-limited source string without accessing storage."""
+        if not isinstance(source, str):
+            raise BadRequest("source must be a string")
+        try:
+            size = len(source.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise BadRequest("source must be valid UTF-8 text") from None
+        if size > self.settings.limits.max_file_size:
+            raise PayloadTooLarge(f"Document exceeds {self.settings.limits.max_file_size} bytes")
+        return Document(source)
+
+    def validate(self, source: str, *, principal: Principal) -> list[ValueIssue]:
+        """Return descriptor and limit issues for one JSON5 source string."""
+        if principal is None:
+            raise Unauthorized("A principal is required")
+        if not principal.has("settings_validate"):
+            raise Forbidden(f"Principal {principal.id!r} lacks settings_validate")
+        try:
+            document = self._document(source)
+            stored = document.stored_value(document.root)
+        except PayloadTooLarge:
+            raise
+        except AisetError as exc:
+            return [ValueIssue("", "parse", exc.message)]
+        issues = check_limits(stored, self.settings.limits)
+        if issues:
+            return issues
+        return _validate_source_value(self.descriptor, self.resolver, self.settings, stored, document)
+
+    def compose(self, sources: Sequence[str]) -> Any:
+        """Return the validated effective value of ordered JSON5 strings for host use.
+
+        The result can contain private values and must not be sent to a client.
+        """
+        if not isinstance(sources, Sequence) or isinstance(sources, (str, bytes)) or not sources:
+            raise BadRequest("At least one source layer is required")
+        combined: Any = None
+        for index, source in enumerate(sources):
+            try:
+                document = self._document(source)
+                value = document.stored_value(document.root)
+            except PayloadTooLarge:
+                raise
+            except AisetError:
+                raise ValidationError("A source layer is invalid") from None
+            if check_limits(value, self.settings.limits):
+                raise ValidationError("A source layer exceeds structural limits")
+            combined = value if index == 0 else merge(combined, value, prefer="update")
+            if check_limits(combined, self.settings.limits):
+                raise ValidationError("The composed configuration exceeds structural limits")
+        effective, issues = build_effective(combined, self.descriptor.root, self.resolver)
+        if not any(issue.severity == "error" for issue in issues):
+            issues.extend(
+                validate_document(effective, self.descriptor.root, limits=self.settings.limits)
+            )
+        if any(issue.severity == "error" for issue in issues):
+            raise ValidationError("The composed configuration is invalid")
+        return effective
+
+    def edit(
+        self, source: str, path: str, value_text: str, *, principal: Principal
+    ) -> str:
+        """Return a validated, source-preserving edit without persisting it."""
+        candidate = self._edit_candidate(source, path, value_text, principal)
+        stored = candidate.stored_value(candidate.root)
+        issues = check_limits(stored, self.settings.limits)
+        if not issues:
+            issues = _validate_source_value(
+                self.descriptor, self.resolver, self.settings, stored, candidate
+            )
+        errors = [issue.to_dict() for issue in issues if issue.severity == "error"]
+        if errors:
+            raise ValidationError("Candidate configuration is invalid", issues=errors)
+        return candidate.text
+
+    def edit_layer(
+        self,
+        sources: Sequence[str],
+        layer_index: int,
+        path: str,
+        value_text: str,
+        *,
+        principal: Principal,
+    ) -> str:
+        """Return one edited JSON5 layer after validating the combined candidate.
+
+        The trusted host must authorize the selected layer and its paths, and
+        atomically check all captured revisions before persisting the result.
+        The returned source is not filtered for client disclosure.
+        """
+        if (
+            not isinstance(sources, Sequence)
+            or isinstance(sources, (str, bytes))
+            or not isinstance(layer_index, int)
+            or isinstance(layer_index, bool)
+            or not 0 <= layer_index < len(sources)
+        ):
+            raise BadRequest("A valid source layer index is required")
+        candidate = self._edit_candidate(sources[layer_index], path, value_text, principal)
+        updated_sources = list(sources)
+        updated_sources[layer_index] = candidate.text
+        self.compose(updated_sources)
+        return candidate.text
+
+    def _edit_candidate(
+        self, source: str, path: str, value_text: str, principal: Principal
+    ) -> Document:
+        """Authorize and return a source-preserving JSON5 candidate."""
+        if principal is None:
+            raise Unauthorized("A principal is required")
+        if not principal.has("settings_write"):
+            raise Forbidden(f"Principal {principal.id!r} lacks settings_write")
+        if not path:
+            raise Forbidden("The root pointer is read-only")
+        if node_at(self.descriptor, path) is None:
+            raise NotFound(f"Path {path!r} is not declared by the descriptor")
+        before = self._document(source)
+        candidate = self._document(before.apply_set(path, value_text))
+        _authorize_source_candidate(
+            self.descriptor, before, candidate, principal, strict_read_only=True
+        )
+        return candidate
 
 
 def _issue_summary(issues: list[ValueIssue]) -> str:

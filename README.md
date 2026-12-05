@@ -96,6 +96,44 @@ assert result.stored and result.application_state == "applied"
 merged = merge({"a": {"b": 1}}, {"a": {"c": 2}})
 ```
 
+For a host that owns persistence, `SourceService` validates and edits JSON5
+strings without reading or writing a file:
+
+```python
+from aiset.service import Principal, SourceService
+
+source_service = SourceService(open("examples/descriptor.json5").read())
+candidate = source_service.edit(source, "/log_level", '"critical"',
+                                principal=Principal.demo())
+issues = source_service.validate(candidate, principal=Principal.demo())
+```
+
+The host owns storage, revisions, concurrency, backups and notifications for
+these source-only operations. `edit` raises on invalid or forbidden changes.
+For trusted server-side processing, `compose([user, published, private])`
+merges ordered JSON5 sources with later layers taking precedence, then resolves
+and validates the combined value. Its result can contain private values and
+must not be sent directly to clients. This primitive does not provide
+principal-specific views or snapshot-consistent persistence. `edit_layer` can
+prepare a source-preserving edit to one layer and validate the combined result;
+the trusted host must authorize the layer and its paths and atomically compare
+all captured layer revisions before saving it. It is not a client-facing layer
+API; its returned source is not filtered for disclosure. It does not provide
+private-data filtering or administrator overrides.
+
+For byte-exact opaque documents, `HostedService` accepts a host-provided
+`HostStore`. Register a document with `opaque=True`, `max_bytes`, and optionally
+`per_principal=True`; `create`, `load`, and `set` exchange bytes and opaque
+revisions. `capabilities` reports `validation_authority: "none"`. The store
+must enforce exclusive creation, atomic compare-and-swap and any aggregate
+quota, including backups. For tenant-scoped documents, the host supplies
+`Principal.tenant_id`; `settings_admin` permits selecting another tenant
+explicitly. This API currently supports opaque documents only.
+Pass it as `hosted_service` to `create_app` or `create_asgi_app` to enable the
+opaque HTTP routes. A host principal resolver is mandatory; the JSON `source`
+field contains base64-encoded bytes. See [SPEC_service.md](SPEC_service.md)
+for routes and error semantics.
+
 For layer imports, arrays are still replaced by default. Opt into the stable
 element union with `array_mode="both"` or `array_mode="object"`:
 

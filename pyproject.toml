@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aiset"
-version = "0.1.0"
+version = "0.1.1"
 description = "Shared, encapsulated JSON5 settings library for aidir, aibt, sndbx, colloc and other projects"
 readme = "README.md"
 requires-python = ">=3.10"

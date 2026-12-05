@@ -10,6 +10,8 @@ The adapters are thin; every decision belongs to the service.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import email.utils
 import json
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ from urllib.parse import parse_qs
 
 from . import __version__
 from .errors import AisetError, BadRequest, PayloadTooLarge
+from .hosted import HostedService, OpaqueResult
 from .merge import PREFERENCES, merge
 from .service import Principal, Service
 
@@ -52,6 +55,7 @@ def create_app(
     assets_dir: str | Path | None = None,
     static_map: dict[str, str] | None = None,
     public_documents: bool = False,
+    hosted_service: HostedService | None = None,
 ) -> Callable[[dict[str, Any], Callable[..., Any]], Iterable[bytes]]:
     """Build the WSGI application for one service.
 
@@ -63,6 +67,8 @@ def create_app(
     wants a public document list (a liveness probe, for example) opts in with
     `public_documents=True` rather than getting it by accident.
     """
+    if hosted_service is not None and principal_resolver is None:
+        raise ValueError("A principal resolver is required for hosted documents")
     dispatch = _build_dispatcher(
         service,
         base=base,
@@ -71,6 +77,7 @@ def create_app(
         assets_dir=assets_dir,
         static_map=static_map,
         public_documents=public_documents,
+        hosted_service=hosted_service,
     )
 
     def app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
@@ -112,6 +119,7 @@ def _build_dispatcher(
     assets_dir: str | Path | None = None,
     static_map: dict[str, str] | None = None,
     public_documents: bool = False,
+    hosted_service: HostedService | None = None,
 ) -> Callable[[_Request, Callable[..., Any]], Iterable[bytes]]:
     """Route one normalized request; shared by every transport."""
     base = base.rstrip("/")
@@ -146,6 +154,7 @@ def _build_dispatcher(
                     route,
                     resolve_principal(request),
                     public_documents=public_documents,
+                    hosted_service=hosted_service,
                 )
             if static_root is not None or path.startswith("/assets/"):
                 return _static(start_response, static_root, path, asset_root, static_map or {})
@@ -201,8 +210,44 @@ def _handle_api(
     principal: Principal,
     *,
     public_documents: bool = False,
+    hosted_service: HostedService | None = None,
 ) -> Iterable[bytes]:
     query = parse_qs(request.query)
+
+    if route in ("/document/opaque", "/document/opaque/create", "/document/opaque/capabilities"):
+        if hosted_service is None:
+            raise AisetError("Unknown route", code="NOT_FOUND")
+        if method == "GET" and route == "/document/opaque/capabilities":
+            document, _ = _opaque_identifiers(query)
+            capabilities = hosted_service.capabilities(document, principal=principal)
+            return _json(start_response, 200, {"ok": True, **capabilities})
+        if method == "GET" and route == "/document/opaque":
+            document, tenant_id = _opaque_identifiers(query)
+            result = hosted_service.load(
+                document, principal=principal, tenant_id=tenant_id
+            )
+            return _opaque_json(start_response, 200, result)
+        if method == "POST" and route in ("/document/opaque", "/document/opaque/create"):
+            payload = _body(request, service)
+            encoded = payload.get("source")
+            if not isinstance(encoded, str):
+                raise BadRequest("'source' must be a base64 string")
+            try:
+                source = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise BadRequest("'source' must be a base64 string") from None
+            document, tenant_id = _opaque_identifiers(payload)
+            if route.endswith("/create"):
+                result = hosted_service.create(
+                    document, source, principal=principal, tenant_id=tenant_id
+                )
+                return _opaque_json(start_response, 201, result)
+            result = hosted_service.set(
+                document, source, expected_revision=payload.get("expected_revision"),
+                principal=principal, tenant_id=tenant_id,
+            )
+            return _opaque_json(start_response, 200, result)
+        raise AisetError("Unknown route", code="NOT_FOUND")
 
     if method == "GET" and route == "/descriptor":
         document = _one(query, "document")
@@ -425,6 +470,17 @@ def _one(mapping: dict[str, Any], key: str) -> str | None:
     return value
 
 
+def _opaque_identifiers(mapping: dict[str, Any]) -> tuple[str, str | None]:
+    """Validate the document and optional tenant IDs for opaque routes."""
+    document = _one(mapping, "document")
+    tenant_id = _one(mapping, "tenant_id")
+    if not isinstance(document, str) or not document:
+        raise BadRequest("'document' must be a non-empty string")
+    if tenant_id is not None and (not isinstance(tenant_id, str) or not tenant_id):
+        raise BadRequest("'tenant_id' must be a non-empty string")
+    return document, tenant_id
+
+
 def _body(request: _Request, service: Service) -> dict[str, Any]:
     """Decode a JSON object request body, enforcing the configured body limit."""
     if len(request.body) > service.settings.limits.max_body_bytes:
@@ -448,6 +504,26 @@ def _not_found(start_response: Callable[..., Any]) -> Iterable[bytes]:
 def _json(start_response: Callable[..., Any], status: int, payload: dict[str, Any]) -> Iterable[bytes]:
     body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
     start_response(f"{status} {_reason(status)}", JSON_HEADERS + [("Content-Length", str(len(body)))])
+    return [body]
+
+
+def _opaque_json(
+    start_response: Callable[..., Any], status: int, result: OpaqueResult
+) -> Iterable[bytes]:
+    """Encode opaque bytes for HTTP and forbid caching the response."""
+    payload = {
+        "ok": True,
+        "document": result.document,
+        "source": base64.b64encode(result.source).decode("ascii"),
+        "source_encoding": "base64",
+        "revision": result.revision,
+        "validation_authority": result.validation_authority,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    start_response(
+        f"{status} {_reason(status)}",
+        JSON_HEADERS + [("Cache-Control", "no-store"), ("Content-Length", str(len(body)))],
+    )
     return [body]
 
 

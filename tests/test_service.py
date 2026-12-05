@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from aiset.errors import (
+    BadRequest,
     Forbidden,
     NoValidBackup,
     NotFound,
@@ -19,12 +20,112 @@ from aiset.errors import (
 )
 from aiset.jsonsrc import Document
 from aiset.resolver import Resolver
-from aiset.service import ChangeEvent, Principal, Rejection, Service
+from aiset.service import ChangeEvent, Principal, Rejection, Service, SourceService
 from aiset.store import CommitReport, Settings
-from aiset.validator import ValueIssue
+from aiset.validator import Limits, ValueIssue
 from tests.conftest import DEMO_DESCRIPTOR, DEMO_CONFIG, copy_config, read
 
 LIMITED = Principal(id="reader", permissions=frozenset({"settings_read_source", "settings_read_effective"}))
+
+
+def test_source_service_edits_without_storage_and_preserves_source():
+    """Source-only edits keep comments and enforce normal validation."""
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'name:{type:"string"},count:{type:"int"}}}}'
+    )
+    service = SourceService(descriptor, resolver=Resolver(overrides={}, dotenv={}, environ={}))
+    source = '// header\n{name: "old", count: 1} // end\n'
+    candidate = service.edit(source, "/name", '"new"', principal=Principal.demo())
+    assert candidate == '// header\n{name: "new", count: 1} // end\n'
+    assert not service.validate(candidate, principal=Principal.demo())
+    with pytest.raises(ValidationError):
+        service.edit(source, "/count", '"wrong"', principal=Principal.demo())
+
+
+def test_source_service_applies_descriptor_and_permission_boundaries():
+    """Source-only edits cannot bypass read-only and secret restrictions."""
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'fixed:{type:"string",read_only:true},secret:{type:"string",secret:true}}}}'
+    )
+    service = SourceService(descriptor)
+    principal = Principal(id="writer", permissions=frozenset({"settings_write"}))
+    source = '{fixed:"old",secret:"key"}'
+    with pytest.raises(Forbidden):
+        service.edit(source, "/fixed", '"new"', principal=principal)
+    with pytest.raises(Forbidden):
+        service.edit('{secret:"key"}', "/fixed", '"new"', principal=principal)
+    with pytest.raises(SecretAccessDenied):
+        service.edit(source, "/secret", '"new"', principal=principal)
+    with pytest.raises(Forbidden):
+        service.validate(source, principal=principal)
+
+
+def test_source_service_composes_layers_in_order_before_validation():
+    """Partial layers are merged before descriptor validation and resolution."""
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'name:{type:"string",required:true},'
+        'branch:{type:"object",children:{'
+        'mode:{type:"string"},count:{type:"int"},secret:{type:"string",secret:true}'
+        '}}}}}'
+    )
+    service = SourceService(descriptor, resolver=Resolver(overrides={}, dotenv={}, environ={}))
+    user = '{name:"user",branch:{mode:"local",count:1}}'
+    published = '{branch:{mode:"server",count:2}}'
+    private = '{branch:{secret:"private",count:3}}'
+    assert service.compose([user, published, private]) == {
+        "name": "user", "branch": {"mode": "server", "count": 3, "secret": "private"}
+    }
+    with pytest.raises(ValidationError, match="composed configuration is invalid"):
+        service.compose([user, '{branch:{count:"invalid"}}', private.replace("count:3", "")])
+    with pytest.raises(ValidationError, match="source layer is invalid") as exc:
+        service.compose([user, '{private_key:"do-not-expose" invalid}'])
+    assert "do-not-expose" not in str(exc.value)
+
+
+def test_source_service_composition_resolves_and_checks_combined_limits():
+    """Resolve templates after merging and enforce limits on the combined value."""
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'name:{type:"string",env:{allowed:true}},extra:{type:"string"}}}}'
+    )
+    service = SourceService(
+        descriptor,
+        resolver=Resolver(overrides={"NAME": "resolved"}, dotenv={}, environ={}),
+        settings=Settings(limits=Limits(max_collection_size=1)),
+    )
+    assert service.compose(['{name:"${NAME}"}', '{}']) == {"name": "resolved"}
+    with pytest.raises(ValidationError, match="composed configuration exceeds"):
+        service.compose(['{name:"value"}', '{extra:"value"}'])
+    with pytest.raises(BadRequest):
+        service.compose([])
+    with pytest.raises(BadRequest):
+        service.compose("{}")
+    with pytest.raises(ValidationError, match="source layer is invalid"):
+        service.compose(['{name:"\ud800"}'])
+
+
+def test_source_service_edit_layer_validates_composition_and_preserves_source():
+    """Edit a partial layer without validating it as a complete document."""
+    descriptor = (
+        '{descriptor_version:"1.0",root:{type:"object",children:{'
+        'name:{type:"string",required:true},count:{type:"int"},'
+        'fixed:{type:"string",read_only:true}}}}'
+    )
+    service = SourceService(descriptor, resolver=Resolver(overrides={}, dotenv={}, environ={}))
+    user = '// header\n{count: 1}\n'
+    layers = [user, '{name:"published"}', '{}']
+    candidate = service.edit_layer(layers, 0, "/count", "2", principal=Principal.demo())
+    assert candidate == '// header\n{count: 2}\n'
+    assert layers[0] == user
+    with pytest.raises(ValidationError, match="composed configuration is invalid"):
+        service.edit_layer(layers, 0, "/count", '"wrong"', principal=Principal.demo())
+    with pytest.raises(Forbidden):
+        service.edit_layer(layers, 0, "/fixed", '"new"', principal=Principal.demo())
+    with pytest.raises(BadRequest):
+        service.edit_layer(layers, True, "/count", "2", principal=Principal.demo())
 
 
 def _object_source(text: str, key: str) -> str:

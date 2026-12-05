@@ -14,8 +14,10 @@ from typing import Any
 import pytest
 
 from aiset.asgi import build_environ, create_asgi_app
+from aiset.hosted import HostedService
 from aiset.httpd import create_app
 from aiset.service import Principal
+from tests.test_hosted import MemoryHost
 
 
 class AsgiClient:
@@ -113,6 +115,58 @@ def asgi_client(service) -> AsgiClient:
 def test_health(asgi_client):
     status, payload, _ = asgi_client.get("/api/health")
     assert status == 200 and payload["ok"]
+
+
+def test_hosted_opaque_http_is_byte_exact_and_tenant_scoped(service):
+    """WSGI and ASGI share the authenticated opaque-document routes."""
+    host = HostedService(MemoryHost())
+    host.register("vault", opaque=True, per_principal=True, max_bytes=8)
+    alice = Principal(id="alice", tenant_id="alice")
+    wsgi = WsgiClient(create_app(service, hosted_service=host, principal_resolver=lambda _: alice))
+    asgi = AsgiClient(create_asgi_app(
+        service, hosted_service=host, principal_from_scope=lambda _: alice
+    ))
+    status, created = wsgi.post(
+        "/api/settings/document/opaque/create", {"document": "vault", "source": "/wA="}
+    )
+    assert status == 201 and created["source"] == "/wA="
+    status, loaded, headers = asgi.get("/api/settings/document/opaque", query="document=vault")
+    assert status == 200 and loaded == created
+    assert headers["Cache-Control"] == "no-store"
+    assert loaded["validation_authority"] == "none"
+    status, changed, _ = asgi.post(
+        "/api/settings/document/opaque",
+        {"document": "vault", "source": "AAE=", "expected_revision": created["revision"]},
+    )
+    assert status == 200 and changed["source"] == "AAE="
+    status, error = wsgi.post(
+        "/api/settings/document/opaque",
+        {"document": "vault", "source": "AAE=", "expected_revision": created["revision"]},
+    )
+    assert status == 409 and error["error"]["code"] == "REVISION_CONFLICT"
+    status, error, _ = asgi.get(
+        "/api/settings/document/opaque", query="document=vault&tenant_id=bob"
+    )
+    assert status == 403 and error["error"]["code"] == "FORBIDDEN"
+    status, error = wsgi.post(
+        "/api/settings/document/opaque/create", {"document": "vault", "source": "not base64"}
+    )
+    assert status == 400 and error["error"]["code"] == "BAD_REQUEST"
+
+
+def test_hosted_http_requires_authentication_and_does_not_fall_back_to_demo(service):
+    """Hosted routes cannot acquire demo permissions on missing authentication."""
+    host = HostedService(MemoryHost())
+    host.register("vault", opaque=True, max_bytes=8)
+    with pytest.raises(ValueError):
+        create_app(service, hosted_service=host)
+    with pytest.raises(ValueError):
+        create_asgi_app(service, hosted_service=host)
+    client = AsgiClient(create_asgi_app(
+        service, hosted_service=host, principal_from_scope=lambda _: None
+    ))
+    status, result, _ = client.get("/api/settings/document/opaque", query="document=vault")
+    assert status == 403 and result["error"]["code"] == "FORBIDDEN"
 
 
 @pytest.mark.parametrize(("last", "status"), [

@@ -75,6 +75,69 @@ Argument rules:
   for `validate_descriptor` (which has no document).
 - `paths`, `callback`: used by `subscribe`; see section 13.
 
+### 3a. Source-only operations
+
+`SourceService(descriptor_source, *, resolver=None, settings=None,
+typedef_sources=(), fragments=())` compiles a descriptor without opening a
+store. `edit(source, path, value_text, *, principal) -> str` returns a
+source-preserving, fully validated candidate or raises a service error.
+`validate(source, *, principal) -> list[ValueIssue]` checks one source without
+writing it. These operations apply the ordinary permissions, descriptor rules
+and limits; a read-only node cannot be created or changed by `edit`.
+The host owns persistence, revisions, concurrency, backups and notifications.
+
+`compose(sources: Sequence[str]) -> Any` is a trusted host-side primitive. It
+parses each JSON5 layer, merges them in order using `prefer="update"`, checks
+structural limits, then resolves and validates the combined value. Parse and
+validation failures do not expose layer contents or private paths. The returned
+value can contain secrets: it is not an authorized client view and must not be
+sent directly to clients.
+
+`edit_layer(sources, layer_index, path, value_text, *, principal) -> str` prepares
+a source-preserving candidate for one layer and validates the merged result;
+individual partial layers need not satisfy required fields by themselves. It
+applies ordinary descriptor edit permissions, including read-only restrictions.
+The host must additionally authorize layer and path selection and atomically
+compare all captured layer revisions before persisting. The returned source
+is not filtered for client disclosure. Neither operation
+provides a client-facing layered API, principal-specific projections, or an
+administrator override of read-only fields.
+
+### 3b. Host-owned opaque documents
+
+`HostedService(store)` takes a `HostStore` with `read`, atomic `write` and
+exclusive `create` methods. `register(document_id, *, opaque=True,
+per_principal=False, max_bytes)` allowlists an opaque document. `load`, `set`
+and `create` take a principal and an optional explicit `tenant_id`; source is
+bytes and is never parsed. `set` requires the host revision. `capabilities`
+reports `opaque: true` and `validation_authority: "none"`.
+
+With `per_principal=True`, the default tenant is `Principal.tenant_id`; selecting
+another tenant requires `settings_admin`. A principal without a tenant must
+select one explicitly and have that permission. The service enforces the byte
+limit and the ordinary source-read/write permissions. The host enforces CAS,
+exclusive create and aggregate quotas, including backups. An invalid write
+receipt reports that the operation may have committed; the caller must re-read.
+This API currently supports opaque documents only.
+
+For HTTP, pass `hosted_service` to `create_app` or `create_asgi_app`. A host
+principal resolver is required, and a missing ASGI scope principal is not
+replaced with the demo principal. Under the configured base path:
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/document/opaque/capabilities` | Read registered capabilities by `document`. |
+| GET | `/document/opaque` | Read by `document` and optional `tenant_id`. |
+| POST | `/document/opaque/create` | Create from `document`, `source`, and optional `tenant_id`. |
+| POST | `/document/opaque` | Replace using `document`, `source`, `expected_revision`, and optional `tenant_id`. |
+
+`source` is a base64 string representing arbitrary bytes. Read and write
+responses include `source_encoding: "base64"`, `revision`, and
+`validation_authority: "none"`; responses carrying bytes use
+`Cache-Control: no-store`. The host validates any envelope and enforces the
+aggregate quota. The regular HTTP request-body limit applies to the complete
+JSON request, including base64 expansion, independently of `max_bytes`.
+
 ## 4. Revisions
 
 Revision channels:

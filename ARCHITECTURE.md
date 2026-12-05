@@ -69,6 +69,14 @@ transports only translate.
   documents, enforces permissions and revisions, runs validate/set/operations and
   the doctor, and fires snapshot, application, veto, and save callbacks. All
   transports call this object; there is no separate editing logic per transport.
+  `SourceService` reuses candidate authorization and validation for stateless
+  source-string edits. Its host-only composition primitive merges ordered source
+  layers before resolution and validation; its result can contain secrets and is
+  not a client view. A layer edit validates the combined candidate; layer policy,
+  persistence and concurrency remain the host's responsibility.
+- **`hosted`** — host-owned opaque byte documents with tenant-scoped access and
+  size checks. The host implements revision-checked writes, exclusive creation,
+  backup retention and aggregate quota; no database driver is shipped.
 - **`httpd`**, **`asgi`** — adapters that turn HTTP requests into service calls
   and service results into the documented envelopes and status codes. They share
   the same route dispatcher and serve the bundled assets.
@@ -147,3 +155,7 @@ Principal flows:
    the mechanically fixable part, writing only a fully valid result. Recovery
    and rollback validate and confirm replacement bytes before publishing
    success; rejected bytes are preserved without rotating the LKG chain.
+9. **Host-owned opaque bytes.** Authenticated WSGI/ASGI routes decode base64 to
+   bytes, then `HostedService` selects the tenant and checks permissions and
+   size. The host store performs the revision-checked write or exclusive create;
+   the response re-encodes the untouched bytes and is not cacheable.
